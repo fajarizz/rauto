@@ -1,0 +1,2765 @@
+--[[
+    Rojek AutoPilot  v0.2
+    ---------------------------------------------------------------
+    Built from Cobalt captures in this folder:
+      * PlayerAction: AcceptOffer / DeclineOffer / CancelOrder /
+        SetOnline / SpawnMotor / DismountMotor
+      * Server-driven RouteUpdate + StateSync payloads
+      * Dialogue prompts (customer boarding, cashier handover)
+      * RewardFx popup on job completion
+
+    Flow:
+      1. Mount bike (SpawnMotor + sit)
+      2. Accept offer
+      3. Follow the server route for the current leg
+      4. Rojek: pickup dialogue -> dropoff -> hold for reward
+      5. Rofood/Rosend/Romart: merchant leg -> dismount -> walk to
+         ShopStaff cashier -> dialogue "take" -> remount -> customer
+      6. Hold at final target until RewardFx arrives
+
+    Driving has an Auto mode that tries Seat -> Velocity -> CFrame and
+    locks onto whichever actually moves the bike, logging its probe.
+
+    SAFETY: Dry Run is ON by default. Remote actions are logged only.
+
+    Undocumented game internals; use at your own risk.
+]]
+
+if _G.RojekAuto and type(_G.RojekAuto.Destroy) == "function" then
+    pcall(_G.RojekAuto.Destroy)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local PathfindingService = game:GetService("PathfindingService")
+local LocalPlayer = Players.LocalPlayer
+
+-- ================================================================
+-- Config
+-- ================================================================
+local CFG = {
+    enabled = false,
+    dryRun = true,
+    autoOnline = true,
+    autoAccept = true,
+    autoMount = true,
+    autoDialogue = true,
+    autoDrive = true,
+    autoShop = true,
+    debug = true,
+    driverMode = "Auto",      -- Auto | Velocity | Seat | CFrame | Humanoid | None
+    speed = 55,
+    acceptDelay = 0.8,
+    dialogueDelay = 0.9,
+    waypointRadius = 12,
+    arriveRadius = 8,
+    stabilize = true,
+    steerInvert = false,
+    maxLogEntries = 160,
+}
+
+local state = {
+    dead = false,
+    jobState = "Idle",
+    availability = "-",
+    order = nil,
+    service = nil,
+    twoLeg = false,
+    route = nil,
+    waypoints = {},
+    wpIndex = 1,
+    routeSig = nil,
+    routeTargetName = nil,
+    routeTargetId = nil,
+    routeDistance = nil,
+    arrived = false,
+    arrivedAt = nil,
+    seated = false,
+    mySeat = nil,
+    nextMountAt = 0,
+    spawnAttempts = 0,
+    mountWarned = false,
+    lastAcceptOrderId = nil,
+    acceptedOrderId = nil,
+    lastDialogueKey = nil,
+    lastReward = nil,
+    completed = 0,
+    stuckSince = nil,
+    reverseUntil = 0,
+    onlineAttempts = 0,
+    nextOnlineAt = 0,
+    onlineGaveUp = false,
+    onlineSent = false,
+    initialLoaded = false,
+    pulling = false,
+    full = nil,
+
+    -- auto driver
+    autoPick = nil,
+    autoCandidate = nil,
+    autoCheckAt = 0,
+    autoSamplePos = nil,
+    autoSampleWp = nil,
+    probeOrderId = nil,
+    debugAt = 0,
+    driveReason = "idle",
+
+    -- shop / merchant pickup
+    shopPhase = nil,          -- Dismounting | Walking | Talking | nil
+    shopStartedAt = 0,
+    shopNpc = nil,
+    shopNpcScanAt = 0,
+    shopPath = nil,
+    shopPathIndex = 1,
+    shopPathAt = 0,
+    shopPathBusy = false,
+    shopPromptAt = 0,
+    shopLastMove = nil,
+    shopWarned = false,
+    shopFinishAt = nil,
+    shopRetryAt = 0,
+    shopTalkAt = 0,
+}
+
+-- ================================================================
+-- Forward declarations
+-- ================================================================
+local log, updateStatus, destroy, copyLogs
+local setOnline, ensureOnline, getRig, stopMotion, clearAlign, pullInitialState
+local applyState, scheduleAccept, setRoute, handleDialogue, handleReward
+local tryMount, driveTick, updateShop
+
+-- ================================================================
+-- Palette (game UITheme)
+-- ================================================================
+local C = {
+    bg = Color3.fromRGB(17, 18, 20),
+    card = Color3.fromRGB(27, 29, 32),
+    card2 = Color3.fromRGB(35, 38, 42),
+    line = Color3.fromRGB(55, 59, 64),
+    text = Color3.fromRGB(240, 243, 246),
+    muted = Color3.fromRGB(150, 155, 160),
+    accent = Color3.fromRGB(32, 214, 107),
+    accentDim = Color3.fromRGB(20, 110, 62),
+    warn = Color3.fromRGB(245, 158, 11),
+    danger = Color3.fromRGB(239, 68, 68),
+    info = Color3.fromRGB(96, 165, 250),
+    gold = Color3.fromRGB(222, 190, 112),
+}
+
+-- ================================================================
+-- Helpers
+-- ================================================================
+local function make(class, props)
+    local inst = Instance.new(class)
+    if props then
+        for k, v in pairs(props) do
+            if k ~= "Parent" then
+                inst[k] = v
+            end
+        end
+    end
+    return inst
+end
+
+local function corner(parent, radius)
+    local c = make("UICorner", { CornerRadius = UDim.new(0, radius) })
+    c.Parent = parent
+    return c
+end
+
+local function stroke(parent, color, thickness)
+    local s = make("UIStroke", {
+        Color = color or C.line,
+        Thickness = thickness or 1,
+        Transparency = 0.25,
+    })
+    s.Parent = parent
+    return s
+end
+
+local function esc(value)
+    local s = tostring(value == nil and "-" or value)
+    s = s:gsub("&", "&amp;")
+    s = s:gsub("<", "&lt;")
+    s = s:gsub(">", "&gt;")
+    return s
+end
+
+local function commas(n)
+    n = tonumber(n) or 0
+    local s = tostring(math.floor(n))
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):gsub("^,", "")
+    return out:reverse()
+end
+
+local function hex(color)
+    return string.format("%02x%02x%02x",
+        math.floor(color.R * 255 + 0.5),
+        math.floor(color.G * 255 + 0.5),
+        math.floor(color.B * 255 + 0.5))
+end
+
+local function kv(key, value)
+    return "<font color='#" .. hex(C.muted) .. "'>" .. key .. "</font> " .. esc(value)
+end
+
+local function flatDist(a, b)
+    local dx = b.X - a.X
+    local dz = b.Z - a.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function flatDir(a, b)
+    local dx = b.X - a.X
+    local dz = b.Z - a.Z
+    local m = math.sqrt(dx * dx + dz * dz)
+    if m < 0.0001 then
+        return Vector3.new(0, 0, 0)
+    end
+    return Vector3.new(dx / m, 0, dz / m)
+end
+
+local function nearestWaypointIndex(pos, wps)
+    local best, bestD = 1, math.huge
+    for i = 1, #wps do
+        local d = flatDist(pos, wps[i])
+        if d < bestD then
+            best, bestD = i, d
+        end
+    end
+    return best
+end
+
+local function remainingDistance(pos, wps, idx)
+    if type(wps) ~= "table" or #wps == 0 then
+        return 0
+    end
+    idx = math.clamp(idx or 1, 1, #wps)
+    local total = flatDist(pos, wps[idx])
+    for i = idx, #wps - 1 do
+        total = total + flatDist(wps[i], wps[i + 1])
+    end
+    return total
+end
+
+local function classifyOrder(order)
+    if type(order) ~= "table" then
+        return nil, false
+    end
+    local svc = tostring(order.ServiceType or "")
+    if svc == "" then
+        local pid = tostring(order.PickupLocationId or ""):upper()
+        if pid:find("^MART_") then
+            svc = "Romart"
+        elseif pid:find("^FOOD_") or pid:find("^REST") then
+            svc = "Rofood"
+        elseif pid:find("^SEND_") or pid:find("^OFFICE_") or pid:find("^PACK_") then
+            svc = "Rosend"
+        elseif type(order.Items) == "table" and #order.Items > 0 then
+            svc = "Rofood"
+        end
+    end
+    local lower = svc:lower()
+    local twoLeg = (lower == "rofood" or lower == "rosend" or lower == "romart")
+    if order.SecondLocationId ~= nil then
+        twoLeg = true
+    end
+    if not twoLeg and type(order.Items) == "table" and #order.Items > 0 then
+        twoLeg = true
+    end
+    if svc == "" then
+        svc = "Rojek"
+    end
+    return svc, twoLeg
+end
+
+local function describeLeg(route)
+    if not state.order or type(route) ~= "table" then
+        return ""
+    end
+    local tid = tostring(route.TargetLocationId or "")
+    if tid == "" then
+        return ""
+    end
+    local legs = {}
+    if state.order.PickupLocationId then
+        table.insert(legs, { id = tostring(state.order.PickupLocationId), name = "pickup" })
+    end
+    if state.order.DropoffLocationId then
+        table.insert(legs, { id = tostring(state.order.DropoffLocationId), name = "dropoff" })
+    end
+    if state.order.SecondLocationId then
+        table.insert(legs, { id = tostring(state.order.SecondLocationId), name = "stop2" })
+    end
+    for i = 1, #legs do
+        if legs[i].id == tid then
+            return string.format("leg %d/%d %s", i, #legs, legs[i].name)
+        end
+    end
+    return tid
+end
+
+local function isMerchantRoute(route)
+    if not state.twoLeg or not state.order then
+        return false
+    end
+    route = route or state.route
+    if type(route) ~= "table" then
+        return false
+    end
+    return tostring(route.TargetLocationId or "") == tostring(state.order.PickupLocationId or "")
+end
+
+local function summarizeResult(res)
+    if type(res) == "table" then
+        local bits = {}
+        local keys = { "Ok", "OK", "Success", "Message", "Reason", "Error", "State" }
+        for i = 1, #keys do
+            if res[keys[i]] ~= nil then
+                table.insert(bits, keys[i] .. "=" .. tostring(res[keys[i]]))
+            end
+        end
+        if #bits > 0 then
+            return "{" .. table.concat(bits, ", ") .. "}"
+        end
+        local n = 0
+        for _ in pairs(res) do
+            n = n + 1
+        end
+        return string.format("<table %d fields>", n)
+    end
+    return tostring(res)
+end
+
+local function rootOwnerName(root)
+    if not root then
+        return "-"
+    end
+    local ok, owner = pcall(function()
+        return root:GetNetworkOwner()
+    end)
+    if not ok then
+        return "unknown"
+    end
+    if owner then
+        return owner.Name
+    end
+    return "server/none"
+end
+
+-- ================================================================
+-- GUI (horizontal: status+log left, controls right)
+-- ================================================================
+local guiParent
+if gethui then
+    local ok, hui = pcall(function()
+        return gethui()
+    end)
+    if ok and hui then
+        guiParent = hui
+    end
+end
+if not guiParent then
+    local ok, cg = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and cg then
+        guiParent = cg
+    end
+end
+if not guiParent then
+    guiParent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local WIN_W, WIN_H, MIN_H = 800, 450, 46
+local LEFT_W, RIGHT_W, GAP = 452, 316, 8
+local BODY_PAD = 12
+local INNER_H = WIN_H - 46 - BODY_PAD * 2
+local STATUS_H = 146
+local LOG_Y = STATUS_H + 8
+local LOG_H = INNER_H - LOG_Y
+
+local screen = make("ScreenGui", {
+    Name = "RojekAutoGui",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 999,
+})
+local parentOk = pcall(function()
+    screen.Parent = guiParent
+end)
+if not parentOk or not screen.Parent then
+    screen.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local win = make("Frame", {
+    Name = "Window",
+    Size = UDim2.fromOffset(WIN_W, WIN_H),
+    Position = UDim2.fromScale(0.5, 0.5),
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    BackgroundColor3 = C.bg,
+    BorderSizePixel = 0,
+    Active = true,
+    ClipsDescendants = true,
+})
+win.Parent = screen
+corner(win, 16)
+stroke(win, C.line, 1)
+
+-- Fit to small viewports.
+local uiScale = make("UIScale", { Scale = 1 })
+uiScale.Parent = win
+local viewportConn = nil
+local function fitWindow()
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local vp = cam.ViewportSize
+    local s = math.min(1, (vp.X - 24) / WIN_W, (vp.Y - 24) / WIN_H)
+    uiScale.Scale = math.max(0.55, s)
+end
+local function watchCamera()
+    if viewportConn then
+        viewportConn:Disconnect()
+        viewportConn = nil
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        viewportConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(fitWindow)
+    end
+end
+fitWindow()
+watchCamera()
+local currentCameraConn = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    watchCamera()
+    fitWindow()
+end)
+
+-- ---------- title bar ----------
+local bar = make("Frame", {
+    Name = "Bar",
+    Size = UDim2.new(1, 0, 0, 46),
+    BackgroundTransparency = 1,
+})
+bar.Parent = win
+
+local dragArea = make("Frame", {
+    Size = UDim2.new(1, -90, 1, 0),
+    BackgroundTransparency = 1,
+    Active = true,
+})
+dragArea.Parent = bar
+
+local logo = make("Frame", {
+    Size = UDim2.fromOffset(28, 28),
+    Position = UDim2.fromOffset(12, 9),
+    BackgroundColor3 = C.accentDim,
+    BorderSizePixel = 0,
+})
+logo.Parent = dragArea
+corner(logo, 9)
+local logoText = make("TextLabel", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    Text = "R",
+    Font = Enum.Font.BuilderSansExtraBold,
+    TextSize = 16,
+    TextColor3 = C.text,
+})
+logoText.Parent = logo
+
+local title = make("TextLabel", {
+    Position = UDim2.fromOffset(48, 6),
+    Size = UDim2.new(1, -60, 0, 18),
+    BackgroundTransparency = 1,
+    Text = "Rojek AutoPilot",
+    Font = Enum.Font.BuilderSansBold,
+    TextSize = 13,
+    TextColor3 = C.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+title.Parent = dragArea
+
+local subtitle = make("TextLabel", {
+    Position = UDim2.fromOffset(48, 23),
+    Size = UDim2.new(1, -60, 0, 14),
+    BackgroundTransparency = 1,
+    Text = "v0.2  *  paused",
+    Font = Enum.Font.BuilderSans,
+    TextSize = 10,
+    TextColor3 = C.muted,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+})
+subtitle.Parent = dragArea
+
+local function barButton(text, xOffset)
+    local b = make("TextButton", {
+        Size = UDim2.fromOffset(24, 24),
+        Position = UDim2.new(1, xOffset, 0, 11),
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = text,
+        Font = Enum.Font.BuilderSansBold,
+        TextSize = 13,
+        TextColor3 = C.muted,
+    })
+    b.Parent = bar
+    corner(b, 7)
+    b.MouseEnter:Connect(function()
+        b.BackgroundColor3 = C.line
+    end)
+    b.MouseLeave:Connect(function()
+        b.BackgroundColor3 = C.card2
+    end)
+    return b
+end
+
+local minBtn = barButton("-", -60)
+local closeBtn = barButton("x", -32)
+
+-- ---------- body ----------
+local body = make("Frame", {
+    Name = "Body",
+    Position = UDim2.new(0, 0, 0, 46),
+    Size = UDim2.new(1, 0, 1, -46),
+    BackgroundTransparency = 1,
+})
+body.Parent = win
+local bodyPad = make("UIPadding", {
+    PaddingLeft = UDim.new(0, BODY_PAD),
+    PaddingRight = UDim.new(0, BODY_PAD),
+    PaddingTop = UDim.new(0, BODY_PAD),
+    PaddingBottom = UDim.new(0, BODY_PAD),
+})
+bodyPad.Parent = body
+
+local leftCol = make("Frame", {
+    Size = UDim2.new(0, LEFT_W, 0, INNER_H),
+    BackgroundTransparency = 1,
+})
+leftCol.Parent = body
+
+local rightCol = make("Frame", {
+    Position = UDim2.fromOffset(LEFT_W + GAP, 0),
+    Size = UDim2.new(0, RIGHT_W, 0, INNER_H),
+    BackgroundTransparency = 1,
+})
+rightCol.Parent = body
+
+-- ---------- status card ----------
+local statusCard = make("Frame", {
+    Size = UDim2.new(1, 0, 0, STATUS_H),
+    BackgroundColor3 = C.card,
+    BorderSizePixel = 0,
+})
+statusCard.Parent = leftCol
+corner(statusCard, 12)
+stroke(statusCard, C.line, 1)
+local statusPad = make("UIPadding", {
+    PaddingLeft = UDim.new(0, 11),
+    PaddingRight = UDim.new(0, 11),
+    PaddingTop = UDim.new(0, 9),
+    PaddingBottom = UDim.new(0, 9),
+})
+statusPad.Parent = statusCard
+local statusLayout = make("UIListLayout", {
+    Padding = UDim.new(0, 2),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+statusLayout.Parent = statusCard
+
+local function statusLine(order, height, size, color, rich)
+    local lbl = make("TextLabel", {
+        LayoutOrder = order,
+        Size = UDim2.new(1, 0, 0, height),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.BuilderSans,
+        TextSize = size,
+        TextColor3 = color or C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        RichText = rich == true,
+        Text = "",
+    })
+    lbl.Parent = statusCard
+    return lbl
+end
+
+local stateLabel = statusLine(1, 24, 18, C.text, true)
+stateLabel.Font = Enum.Font.BuilderSansExtraBold
+local metaLabel = statusLine(2, 16, 11, C.text, true)
+local targetLabel = statusLine(3, 16, 11, C.text, true)
+local rewardLabel = statusLine(4, 16, 11, C.text, true)
+local driveLabel = statusLine(5, 16, 11, C.text, true)
+
+-- ---------- log card ----------
+local logCard = make("Frame", {
+    Position = UDim2.new(0, 0, 0, LOG_Y),
+    Size = UDim2.new(1, 0, 0, LOG_H),
+    BackgroundColor3 = C.card,
+    BorderSizePixel = 0,
+})
+logCard.Parent = leftCol
+corner(logCard, 12)
+stroke(logCard, C.line, 1)
+local logHeader = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 26),
+    BackgroundTransparency = 1,
+})
+logHeader.Parent = logCard
+local logTitle = make("TextLabel", {
+    Position = UDim2.fromOffset(10, 0),
+    Size = UDim2.new(1, -170, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "Log",
+    Font = Enum.Font.BuilderSansBold,
+    TextSize = 11,
+    TextColor3 = C.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+logTitle.Parent = logHeader
+
+local logEntries = {}
+local logBuffer = {}
+local logCounter = 0
+
+local function headerButton(text, xOffset)
+    local b = make("TextButton", {
+        Size = UDim2.fromOffset(42, 18),
+        Position = UDim2.new(1, xOffset, 0.5, -9),
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = text,
+        Font = Enum.Font.BuilderSans,
+        TextSize = 10,
+        TextColor3 = C.muted,
+    })
+    b.Parent = logHeader
+    corner(b, 6)
+    b.MouseEnter:Connect(function()
+        b.BackgroundColor3 = C.line
+    end)
+    b.MouseLeave:Connect(function()
+        b.BackgroundColor3 = C.card2
+    end)
+    return b
+end
+
+local onlineBtn = headerButton("online", -138)
+local copyBtn = headerButton("copy", -92)
+local clearBtn = headerButton("clear", -46)
+
+local logScroll = make("ScrollingFrame", {
+    Position = UDim2.fromOffset(8, 26),
+    Size = UDim2.new(1, -16, 1, -32),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = C.line,
+})
+logScroll.Parent = logCard
+local logLayout = make("UIListLayout", {
+    Padding = UDim.new(0, 2),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+logLayout.Parent = logScroll
+
+-- ---------- controls card ----------
+local controls = make("Frame", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundColor3 = C.card,
+    BorderSizePixel = 0,
+})
+controls.Parent = rightCol
+corner(controls, 12)
+stroke(controls, C.line, 1)
+local controlsPad = make("UIPadding", {
+    PaddingLeft = UDim.new(0, 9),
+    PaddingRight = UDim.new(0, 9),
+    PaddingTop = UDim.new(0, 9),
+    PaddingBottom = UDim.new(0, 9),
+})
+controlsPad.Parent = controls
+local controlsLayout = make("UIListLayout", {
+    Padding = UDim.new(0, 6),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+controlsLayout.Parent = controls
+
+local gridHolder = make("Frame", {
+    LayoutOrder = 1,
+    Size = UDim2.new(1, 0, 0, 155),
+    BackgroundTransparency = 1,
+})
+gridHolder.Parent = controls
+local grid = make("UIGridLayout", {
+    CellSize = UDim2.new(0.5, -3, 0, 27),
+    CellPadding = UDim2.new(0, 6, 0, 5),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+grid.Parent = gridHolder
+
+local function makeToggle(layoutOrder, label, initial, onChange)
+    local cell = make("TextButton", {
+        LayoutOrder = layoutOrder,
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+    })
+    cell.Parent = gridHolder
+    corner(cell, 8)
+
+    local text = make("TextLabel", {
+        Position = UDim2.fromOffset(9, 0),
+        Size = UDim2.new(1, -46, 1, 0),
+        BackgroundTransparency = 1,
+        Text = label,
+        Font = Enum.Font.BuilderSansMedium,
+        TextSize = 11,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    text.Parent = cell
+
+    local track = make("Frame", {
+        Size = UDim2.fromOffset(28, 16),
+        Position = UDim2.new(1, -35, 0.5, -8),
+        BackgroundColor3 = C.line,
+        BorderSizePixel = 0,
+    })
+    track.Parent = cell
+    corner(track, 8)
+
+    local knob = make("Frame", {
+        Size = UDim2.fromOffset(12, 12),
+        Position = UDim2.fromOffset(2, 2),
+        BackgroundColor3 = C.muted,
+        BorderSizePixel = 0,
+    })
+    knob.Parent = track
+    corner(knob, 6)
+
+    local api = { Value = initial and true or false }
+    local function render()
+        local on = api.Value == true
+        track.BackgroundColor3 = on and C.accentDim or C.line
+        knob.BackgroundColor3 = on and C.accent or C.muted
+        TweenService:Create(knob, TweenInfo.new(0.15), {
+            Position = UDim2.fromOffset(on and 14 or 2, 2),
+        }):Play()
+    end
+    function api:Set(value, silent)
+        api.Value = value and true or false
+        render()
+        if not silent and onChange then
+            onChange(api.Value)
+        end
+    end
+    cell.Activated:Connect(function()
+        api:Set(not api.Value)
+    end)
+    render()
+    return api
+end
+
+local function onMaster(v)
+    CFG.enabled = v
+    if v then
+        log("info", "Autopilot enabled" .. (CFG.dryRun and " (dry run)" or " (LIVE)"))
+        state.nextMountAt = 0
+        state.spawnAttempts = 0
+        state.onlineAttempts = 0
+        state.nextOnlineAt = 0
+        state.onlineGaveUp = false
+        if CFG.autoOnline and ensureOnline then
+            ensureOnline(false)
+        end
+        if pullInitialState then
+            pullInitialState()
+        end
+        if state.jobState == "OfferPending" and state.order and scheduleAccept then
+            scheduleAccept(state.order)
+        end
+    else
+        log("warn", "Autopilot paused")
+        local rig = getRig()
+        if rig then
+            stopMotion(rig)
+        end
+        if clearAlign then
+            clearAlign()
+        end
+    end
+    updateStatus()
+end
+
+local function onDry(v)
+    CFG.dryRun = v
+    if v then
+        log("info", "Dry run ON - remotes are logged, not fired")
+    else
+        log("warn", "Dry run OFF - remote actions will fire")
+        if CFG.enabled and CFG.autoOnline and ensureOnline then
+            ensureOnline(false)
+        end
+        if CFG.enabled and state.jobState == "OfferPending" and state.order and scheduleAccept then
+            state.lastAcceptOrderId = nil
+            scheduleAccept(state.order)
+        end
+    end
+    updateStatus()
+end
+
+local function onAutoOnline(v)
+    CFG.autoOnline = v
+    log("info", "Auto SetOnline " .. (v and "enabled" or "disabled"))
+    if v and CFG.enabled and ensureOnline then
+        ensureOnline(false)
+    end
+end
+
+local function onAccept(v)
+    CFG.autoAccept = v
+    if v and CFG.enabled and state.jobState == "OfferPending" and state.order and scheduleAccept then
+        scheduleAccept(state.order)
+    end
+end
+
+local function onMount(v)
+    CFG.autoMount = v
+end
+
+local function onDialogue(v)
+    CFG.autoDialogue = v
+end
+
+local function onDrive(v)
+    CFG.autoDrive = v
+    if not v then
+        local rig = getRig()
+        if rig then
+            stopMotion(rig)
+        end
+    end
+end
+
+local function onShop(v)
+    CFG.autoShop = v
+    if not v and state.shopPhase then
+        state.shopPhase = nil
+        state.shopFinishAt = nil
+        state.nextMountAt = 0
+        log("info", "Auto Shop disabled mid-sequence")
+    end
+end
+
+local function onDebug(v)
+    CFG.debug = v
+end
+
+makeToggle(1, "Master", CFG.enabled, onMaster)
+makeToggle(2, "Dry Run", CFG.dryRun, onDry)
+makeToggle(3, "Auto Online", CFG.autoOnline, onAutoOnline)
+makeToggle(4, "Auto Accept", CFG.autoAccept, onAccept)
+makeToggle(5, "Auto Mount", CFG.autoMount, onMount)
+makeToggle(6, "Auto Dialogue", CFG.autoDialogue, onDialogue)
+makeToggle(7, "Auto Drive", CFG.autoDrive, onDrive)
+makeToggle(8, "Auto Shop", CFG.autoShop, onShop)
+makeToggle(9, "Debug Drive", CFG.debug, onDebug)
+
+-- driver mode cycler
+local MODES = { "Auto", "Velocity", "Seat", "CFrame", "Humanoid", "None" }
+local modeRow = make("TextButton", {
+    LayoutOrder = 2,
+    Size = UDim2.new(1, 0, 0, 28),
+    BackgroundColor3 = C.card2,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Text = "",
+})
+modeRow.Parent = controls
+corner(modeRow, 8)
+local modeName = make("TextLabel", {
+    Position = UDim2.fromOffset(10, 0),
+    Size = UDim2.new(1, -120, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "Driver mode",
+    Font = Enum.Font.BuilderSans,
+    TextSize = 11,
+    TextColor3 = C.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+modeName.Parent = modeRow
+local modeValue = make("TextLabel", {
+    Position = UDim2.new(1, -110, 0, 0),
+    Size = UDim2.fromOffset(100, 28),
+    BackgroundTransparency = 1,
+    Text = CFG.driverMode .. "  >",
+    Font = Enum.Font.BuilderSansBold,
+    TextSize = 11,
+    TextColor3 = C.accent,
+    TextXAlignment = Enum.TextXAlignment.Right,
+})
+modeValue.Parent = modeRow
+
+modeRow.Activated:Connect(function()
+    local current = 1
+    for i = 1, #MODES do
+        if MODES[i] == CFG.driverMode then
+            current = i
+            break
+        end
+    end
+    local newMode = MODES[(current % #MODES) + 1]
+    CFG.driverMode = newMode
+    state.autoPick = nil
+    state.autoCandidate = nil
+    state.autoCheckAt = 0
+    if newMode ~= "Velocity" and clearAlign then
+        clearAlign()
+    end
+    modeValue.Text = newMode .. "  >"
+    log("info", "Driver mode -> " .. newMode)
+    updateStatus()
+end)
+
+local function makeStepper(layoutOrder, label, key, step, min, max, fmt)
+    local row = make("Frame", {
+        LayoutOrder = layoutOrder,
+        Size = UDim2.new(1, 0, 0, 28),
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+    })
+    row.Parent = controls
+    corner(row, 8)
+
+    local name = make("TextLabel", {
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -140, 1, 0),
+        BackgroundTransparency = 1,
+        Text = label,
+        Font = Enum.Font.BuilderSans,
+        TextSize = 11,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    name.Parent = row
+
+    local value = make("TextLabel", {
+        Position = UDim2.new(1, -108, 0, 0),
+        Size = UDim2.fromOffset(50, 28),
+        BackgroundTransparency = 1,
+        Text = string.format(fmt, CFG[key]),
+        Font = Enum.Font.BuilderSansBold,
+        TextSize = 11,
+        TextColor3 = C.accent,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    })
+    value.Parent = row
+
+    local function makeStepBtn(text, x)
+        local b = make("TextButton", {
+            Size = UDim2.fromOffset(20, 20),
+            Position = UDim2.new(1, x, 0.5, -10),
+            BackgroundColor3 = C.bg,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Text = text,
+            Font = Enum.Font.BuilderSansBold,
+            TextSize = 13,
+            TextColor3 = C.muted,
+        })
+        b.Parent = row
+        corner(b, 6)
+        b.MouseEnter:Connect(function()
+            b.BackgroundColor3 = C.line
+        end)
+        b.MouseLeave:Connect(function()
+            b.BackgroundColor3 = C.bg
+        end)
+        return b
+    end
+
+    local minus = makeStepBtn("-", -54)
+    local plus = makeStepBtn("+", -30)
+    local function refresh()
+        value.Text = string.format(fmt, CFG[key])
+    end
+    local function nudge(delta)
+        CFG[key] = math.clamp(CFG[key] + delta, min, max)
+        refresh()
+    end
+    minus.Activated:Connect(function()
+        nudge(-step)
+    end)
+    plus.Activated:Connect(function()
+        nudge(step)
+    end)
+    return row
+end
+
+makeStepper(3, "Cruise speed", "speed", 5, 20, 100, "%d")
+makeStepper(4, "Reply delay", "dialogueDelay", 0.1, 0.3, 3.0, "%.1fs")
+makeStepper(5, "Accept delay", "acceptDelay", 0.1, 0.2, 3.0, "%.1fs")
+
+-- diagnostics box
+local diagBox = make("Frame", {
+    LayoutOrder = 6,
+    Size = UDim2.new(1, 0, 0, 64),
+    BackgroundColor3 = C.card2,
+    BorderSizePixel = 0,
+})
+diagBox.Parent = controls
+corner(diagBox, 8)
+local diagPad = make("UIPadding", {
+    PaddingLeft = UDim.new(0, 8),
+    PaddingRight = UDim.new(0, 8),
+    PaddingTop = UDim.new(0, 6),
+    PaddingBottom = UDim.new(0, 6),
+})
+diagPad.Parent = diagBox
+local diagLabel = make("TextLabel", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundTransparency = 1,
+    Font = Enum.Font.BuilderSans,
+    TextSize = 10,
+    TextColor3 = C.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true,
+    RichText = true,
+    Text = "",
+})
+diagLabel.Parent = diagBox
+
+-- ---------- log implementation ----------
+local LOG_COLORS = {
+    info = C.muted,
+    action = C.accent,
+    warn = C.warn,
+    error = C.danger,
+    reward = C.gold,
+}
+local LOG_TAGS = {
+    info = "*",
+    action = ">",
+    warn = "!",
+    error = "x",
+    reward = "=",
+}
+
+function log(level, message)
+    if state.dead then
+        return
+    end
+    level = LOG_COLORS[level] and level or "info"
+    local color = LOG_COLORS[level]
+    local stamp = os.date("%H:%M:%S")
+    local text = string.format(
+        "<font color='#%s'>%s</font>  <font color='#%s'>%s</font>  %s",
+        hex(C.muted), stamp, hex(color), LOG_TAGS[level], esc(message)
+    )
+    logCounter = logCounter + 1
+    local entry = make("TextLabel", {
+        LayoutOrder = logCounter,
+        Size = UDim2.new(1, -6, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        Font = Enum.Font.BuilderSans,
+        TextSize = 11,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        RichText = true,
+        Text = text,
+    })
+    entry.Parent = logScroll
+    table.insert(logEntries, entry)
+
+    table.insert(logBuffer, string.format("%s [%s] %s", stamp, level:upper(), tostring(message)))
+    if #logBuffer > 400 then
+        table.remove(logBuffer, 1)
+    end
+
+    if #logEntries > CFG.maxLogEntries then
+        local old = table.remove(logEntries, 1)
+        if old then
+            old:Destroy()
+        end
+    end
+    task.defer(function()
+        if logScroll and logScroll.Parent then
+            logScroll.CanvasPosition = Vector2.new(0, logLayout.AbsoluteContentSize.Y)
+        end
+    end)
+end
+
+local function showCopyPopup(text)
+    local popup = make("Frame", {
+        Size = UDim2.fromOffset(460, 300),
+        Position = UDim2.fromScale(0.5, 0.5),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundColor3 = C.bg,
+        BorderSizePixel = 0,
+        ZIndex = 60,
+    })
+    popup.Parent = screen
+    corner(popup, 12)
+    stroke(popup, C.line, 1)
+    local box = make("TextBox", {
+        Position = UDim2.fromOffset(12, 40),
+        Size = UDim2.new(1, -24, 1, -52),
+        BackgroundColor3 = C.card,
+        BorderSizePixel = 0,
+        Text = text,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        MultiLine = true,
+        ClearTextOnFocus = false,
+        ZIndex = 61,
+    })
+    box.Parent = popup
+    corner(box, 8)
+    local tip = make("TextLabel", {
+        Position = UDim2.fromOffset(12, 10),
+        Size = UDim2.new(1, -60, 0, 20),
+        BackgroundTransparency = 1,
+        Text = "Ctrl+A, Ctrl+C to copy",
+        Font = Enum.Font.BuilderSans,
+        TextSize = 11,
+        TextColor3 = C.muted,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 61,
+    })
+    tip.Parent = popup
+    local x = make("TextButton", {
+        Size = UDim2.fromOffset(24, 20),
+        Position = UDim2.new(1, -32, 0, 10),
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "x",
+        Font = Enum.Font.BuilderSansBold,
+        TextSize = 12,
+        TextColor3 = C.muted,
+        ZIndex = 62,
+    })
+    x.Parent = popup
+    corner(x, 6)
+    x.Activated:Connect(function()
+        popup:Destroy()
+    end)
+    box:CaptureFocus()
+end
+
+function copyLogs()
+    if #logBuffer == 0 then
+        return
+    end
+    local text = table.concat(logBuffer, "\n")
+    local ok = false
+    if typeof(setclipboard) == "function" then
+        ok = pcall(setclipboard, text)
+    elseif typeof(toclipboard) == "function" then
+        ok = pcall(toclipboard, text)
+    end
+    if ok then
+        log("info", "Log copied (" .. #logBuffer .. " lines)")
+    else
+        log("warn", "No clipboard API - copy from the popup")
+        showCopyPopup(text)
+    end
+end
+
+copyBtn.Activated:Connect(function()
+    copyLogs()
+end)
+clearBtn.Activated:Connect(function()
+    for i = 1, #logEntries do
+        if logEntries[i] and logEntries[i].Parent then
+            logEntries[i]:Destroy()
+        end
+    end
+    logEntries = {}
+    logBuffer = {}
+    logCounter = 0
+end)
+onlineBtn.Activated:Connect(function()
+    if ensureOnline then
+        ensureOnline(true)
+    end
+end)
+
+-- ---------- window behaviour ----------
+local minimized = false
+local function setMinimized(v)
+    minimized = v
+    body.Visible = not v
+    TweenService:Create(win, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(WIN_W, v and MIN_H or WIN_H),
+    }):Play()
+end
+minBtn.Activated:Connect(function()
+    setMinimized(not minimized)
+end)
+closeBtn.Activated:Connect(function()
+    if destroy then
+        destroy()
+    end
+end)
+
+local dragging = false
+local dragStart = nil
+local winStart = nil
+dragArea.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        winStart = win.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+local dragChangedConn = UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        win.Position = UDim2.new(
+            winStart.X.Scale,
+            winStart.X.Offset + delta.X,
+            winStart.Y.Scale,
+            winStart.Y.Offset + delta.Y
+        )
+    end
+end)
+
+-- ================================================================
+-- Remotes
+-- ================================================================
+local R = {}
+local connections = {}
+
+local function on(signal, fn)
+    local conn = signal:Connect(fn)
+    table.insert(connections, conn)
+    return conn
+end
+
+local function resolveRemotes()
+    local rojek = ReplicatedStorage:WaitForChild("Rojek", 15)
+    if not rojek then
+        log("error", "ReplicatedStorage.Rojek not found - is this the Rojek game?")
+        return false
+    end
+    local remotes = rojek:WaitForChild("Remotes", 10)
+    if not remotes then
+        log("error", "Rojek.Remotes folder missing")
+        return false
+    end
+    local names = {
+        "PlayerAction",
+        "StateSync",
+        "RouteUpdate",
+        "Dialogue",
+        "RewardFx",
+        "Notification",
+        "GetInitialState",
+    }
+    local all = true
+    for i = 1, #names do
+        local name = names[i]
+        local inst = remotes:FindFirstChild(name)
+        if not inst then
+            inst = remotes:WaitForChild(name, 5)
+        end
+        R[name] = inst
+        if not inst then
+            all = false
+            log("warn", "Remote missing: " .. name)
+        end
+    end
+    return all
+end
+
+-- ================================================================
+-- Remote helpers
+-- ================================================================
+local function invokeAction(name, payload)
+    if CFG.dryRun then
+        log("action", string.format("[dry] PlayerAction:%s %s", name, esc(payload and payload.OrderId or "{}")))
+        return true, "dry-run"
+    end
+    if not R.PlayerAction then
+        log("error", "PlayerAction missing")
+        return false, "PlayerAction missing"
+    end
+    local ok, res = pcall(function()
+        return R.PlayerAction:InvokeServer(name, payload or {})
+    end)
+    if ok then
+        log("action", string.format("PlayerAction:%s -> %s", name, summarizeResult(res)))
+    else
+        log("error", string.format("PlayerAction:%s failed: %s", name, tostring(res)))
+    end
+    return ok, res
+end
+
+function setOnline(onState)
+    if CFG.dryRun then
+        log("action", "[dry] PlayerAction:SetOnline " .. tostring(onState))
+        return
+    end
+    state.onlineSent = true
+    task.spawn(function()
+        invokeAction("SetOnline", { Online = onState and true or false })
+    end)
+end
+
+function ensureOnline(force)
+    if not CFG.autoOnline and not force then
+        return
+    end
+    if CFG.dryRun then
+        if force then
+            log("info", "Online request skipped (dry run)")
+        end
+        return
+    end
+    if state.availability == "Online" and not force then
+        state.onlineAttempts = 0
+        state.nextOnlineAt = 0
+        state.onlineGaveUp = false
+        return
+    end
+    local now = os.clock()
+    if not force and now < state.nextOnlineAt then
+        return
+    end
+    if not force and state.onlineAttempts >= 6 then
+        if not state.onlineGaveUp then
+            state.onlineGaveUp = true
+            log("warn", "Still not Online - press 'online' in the log header to retry")
+        end
+        return
+    end
+    if force then
+        state.onlineAttempts = 0
+        state.onlineGaveUp = false
+    end
+    state.onlineAttempts = state.onlineAttempts + 1
+    state.nextOnlineAt = now + math.min(3 + state.onlineAttempts * 2, 15)
+    log("action", string.format("Online request (%d/6)", state.onlineAttempts))
+    setOnline(true)
+end
+
+local function chooseDialogue(dialogueId, optionId)
+    if CFG.dryRun then
+        log("action", string.format("[dry] Dialogue:Choose(%s, %s)", tostring(dialogueId), tostring(optionId)))
+        return true
+    end
+    if not R.Dialogue then
+        return false
+    end
+    local ok, err = pcall(function()
+        R.Dialogue:FireServer("Choose", dialogueId, optionId)
+    end)
+    if ok then
+        log("action", string.format("Dialogue:Choose(%s, %s) sent", tostring(dialogueId), tostring(optionId)))
+    else
+        log("error", "Dialogue:Choose failed: " .. tostring(err))
+    end
+    return ok
+end
+
+-- ================================================================
+-- Rig helpers
+-- ================================================================
+function getRig()
+    local char = LocalPlayer.Character
+    if not char then
+        return nil
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        return nil
+    end
+    local seat = hum.SeatPart
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if seat then
+        root = seat.AssemblyRootPart or seat
+    end
+    if not root then
+        return nil
+    end
+    return { char = char, hum = hum, seat = seat, root = root, seated = seat ~= nil }
+end
+
+function stopMotion(rig)
+    if not rig then
+        return
+    end
+    if rig.seat and rig.seat:IsA("VehicleSeat") then
+        pcall(function()
+            rig.seat.ThrottleFloat = 0
+            rig.seat.SteerFloat = 0
+            rig.seat.Throttle = 0
+            rig.seat.Steer = 0
+        end)
+    end
+    if rig.root and rig.seated then
+        local v = rig.root.AssemblyLinearVelocity
+        rig.root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+    elseif not rig.seated and rig.hum then
+        rig.hum:MoveTo(rig.root.Position)
+    end
+end
+
+local function setVelocity(rig, dir, speed, dt)
+    if not rig.root then
+        return
+    end
+    local current = rig.root.AssemblyLinearVelocity
+    local desired = Vector3.new(dir.X * speed, current.Y, dir.Z * speed)
+    local blend = 1 - math.exp(-10 * math.max(dt, 0.001))
+    rig.root.AssemblyLinearVelocity = current:Lerp(desired, blend)
+end
+
+local function applyAlign(rig, dir)
+    if not CFG.stabilize or not rig.root then
+        return
+    end
+    local root = rig.root
+    local ao = root:FindFirstChild("RojekAutoAlign")
+    if not ao then
+        local att = make("Attachment", { Name = "RojekAutoAtt" })
+        att.Parent = root
+        ao = make("AlignOrientation", {
+            Name = "RojekAutoAlign",
+            Mode = Enum.OrientationAlignmentMode.OneAttachment,
+            Attachment0 = att,
+            MaxTorque = 1e8,
+            RigidityEnabled = true,
+        })
+        pcall(function()
+            ao.AlignType = Enum.AlignType.Parallel
+        end)
+        ao.Parent = root
+    end
+    ao.CFrame = CFrame.lookAt(root.Position, root.Position + Vector3.new(dir.X, 0, dir.Z))
+end
+
+function clearAlign()
+    local rig = getRig()
+    if rig and rig.root then
+        local ao = rig.root:FindFirstChild("RojekAutoAlign")
+        if ao then
+            ao:Destroy()
+        end
+        local att = rig.root:FindFirstChild("RojekAutoAtt")
+        if att then
+            att:Destroy()
+        end
+    end
+end
+
+local function steerSeat(seat, dir, speed)
+    local localDir = seat.CFrame:VectorToObjectSpace(dir)
+    local steer = math.clamp(localDir.X * 3, -1, 1)
+    if CFG.steerInvert then
+        steer = -steer
+    end
+    pcall(function()
+        seat.SteerFloat = steer
+        seat.ThrottleFloat = math.clamp(speed / math.max(CFG.speed, 1), 0, 1)
+    end)
+end
+
+-- Direct CFrame stepping: works even when the game's controller ignores
+-- throttle/velocity, but bypasses collisions. Used only as the last Auto fallback.
+local function cframeDrive(rig, dir, speed, dt)
+    if not rig.root then
+        return
+    end
+    local step = math.min(speed * dt, 1.2)
+    if step <= 0 then
+        return
+    end
+    local rootCF = rig.root.CFrame
+    local newPos = rootCF.Position + dir * step
+    local newRoot = CFrame.lookAt(newPos, newPos + Vector3.new(dir.X, 0, dir.Z))
+    local worldDelta = newRoot * rootCF:Inverse()
+    local seat = rig.seat
+    local model = seat and seat:FindFirstAncestorOfClass("Model")
+    if model and model ~= rig.char then
+        model:PivotTo(worldDelta * model:GetPivot())
+    else
+        rig.root.CFrame = newRoot
+    end
+    pcall(function()
+        rig.root.AssemblyLinearVelocity = Vector3.zero
+        rig.root.AssemblyAngularVelocity = Vector3.zero
+    end)
+end
+
+-- ================================================================
+-- Route / state
+-- ================================================================
+function setRoute(route)
+    if type(route) ~= "table" then
+        return
+    end
+    local wps = {}
+    local raw = route.Waypoints
+    if type(raw) == "table" then
+        for i = 1, #raw do
+            if typeof(raw[i]) == "Vector3" then
+                table.insert(wps, raw[i])
+            end
+        end
+    end
+    if #wps == 0 and typeof(route.TargetPosition) == "Vector3" then
+        table.insert(wps, route.TargetPosition)
+    end
+
+    local parts = {}
+    for i = 1, #wps do
+        parts[i] = string.format("%.1f:%.1f", wps[i].X, wps[i].Z)
+    end
+    local sig = tostring(route.TargetLocationId) .. "|" .. table.concat(parts, ";")
+    local changed = sig ~= state.routeSig
+
+    state.route = route
+    state.waypoints = wps
+    state.routeSig = sig
+    state.routeTargetId = route.TargetLocationId
+    state.routeTargetName = route.TargetName or route.TargetLocationId or "target"
+    state.routeDistance = tonumber(route.TotalDistanceStuds)
+
+    -- Merchant pickup finished -> next leg arrived -> remount and drive.
+    if state.shopPhase and not isMerchantRoute(route) then
+        state.shopPhase = nil
+        state.shopFinishAt = nil
+        state.shopPath = nil
+        state.shopNpc = nil
+        state.nextMountAt = 0
+        state.spawnAttempts = 0
+        log("action", "Next leg ready - remounting")
+    end
+
+    if changed and #wps > 0 then
+        local rig = getRig()
+        local pos = rig and rig.root.Position or Vector3.new(0, 0, 0)
+        state.wpIndex = nearestWaypointIndex(pos, wps)
+        state.arrived = false
+        state.stuckSince = nil
+        state.reverseUntil = 0
+        local leg = describeLeg(route)
+        log("action", string.format(
+            "Route -> %s (%s)%s  %d wp  %s studs",
+            tostring(state.routeTargetName),
+            tostring(state.routeTargetId),
+            leg ~= "" and (", " .. leg) or "",
+            #wps,
+            state.routeDistance and string.format("%.0f", state.routeDistance) or "?"
+        ))
+    end
+end
+
+local function pickDialogueOption(payload)
+    local options = payload.Options
+    if type(options) ~= "table" or #options == 0 then
+        return nil
+    end
+    local speaker = tostring(payload.Speaker or ""):lower()
+    local focusName = ""
+    if typeof(payload.Focus) == "Instance" then
+        focusName = payload.Focus.Name:lower()
+    end
+
+    local function findId(...)
+        local wanted = { ... }
+        for w = 1, #wanted do
+            for o = 1, #options do
+                if tostring(options[o].Id or ""):lower() == wanted[w] then
+                    return options[o]
+                end
+            end
+        end
+        return nil
+    end
+
+    if state.shopPhase or speaker:find("kasir") or focusName:find("cashier") then
+        local choice = findId("take", "ambil", "iya", "yes")
+        if choice then
+            return choice
+        end
+    end
+    if state.jobState == "ToPickup" then
+        local choice = findId("board", "naik", "geton", "iya", "yes")
+        if choice then
+            return choice
+        end
+    end
+    if state.jobState == "ToDropoff" or state.arrived then
+        local choice = findId("done", "finish", "drop", "dropoff", "antar", "terima", "selesai", "iya", "yes")
+        if choice then
+            return choice
+        end
+    end
+    for o = 1, #options do
+        if options[o].Primary == true then
+            return options[o]
+        end
+    end
+    return options[1]
+end
+
+function handleDialogue(payload)
+    if type(payload) ~= "table" then
+        return
+    end
+    if type(payload.Options) ~= "table" or #payload.Options == 0 then
+        return
+    end
+    if state.shopPhase and typeof(payload.Focus) == "Instance" then
+        state.shopNpc = payload.Focus
+    end
+    if not CFG.enabled or not CFG.autoDialogue then
+        return
+    end
+    local key = tostring(payload.Id) .. "|" .. tostring(payload.Text)
+    if state.lastDialogueKey == key then
+        return
+    end
+    local pick = pickDialogueOption(payload)
+    if not pick then
+        return
+    end
+    state.lastDialogueKey = key
+    log("info", string.format(
+        "Dialogue #%s (%s) -> '%s' in %.1fs",
+        tostring(payload.Id),
+        tostring(payload.Speaker or "?"),
+        tostring(pick.Label or pick.Id),
+        CFG.dialogueDelay
+    ))
+    task.delay(CFG.dialogueDelay, function()
+        if not CFG.enabled or not CFG.autoDialogue then
+            return
+        end
+        chooseDialogue(payload.Id, pick.Id)
+        if state.shopPhase then
+            state.shopFinishAt = os.clock() + 1.8
+        end
+    end)
+end
+
+function handleReward(payload)
+    if type(payload) ~= "table" then
+        return
+    end
+    if payload.Kind ~= "Order" then
+        log("info", "Reward event: " .. tostring(payload.Kind))
+        return
+    end
+    state.lastReward = payload
+    state.completed = state.completed + 1
+    state.arrived = false
+    state.order = nil
+    state.service = nil
+    state.twoLeg = false
+    state.route = nil
+    state.waypoints = {}
+    state.routeSig = nil
+    state.routeTargetId = nil
+    state.routeTargetName = nil
+    state.routeDistance = nil
+    state.wpIndex = 1
+    state.shopPhase = nil
+    state.shopFinishAt = nil
+    state.shopPath = nil
+    state.autoPick = nil
+    state.autoCandidate = nil
+    clearAlign()
+    log("reward", string.format(
+        "Job reward: Rp %s (double Rp %s)  rating %s  perfect %s  streak %s",
+        commas(payload.Amount or 0),
+        commas(payload.DoublePayAmount or 0),
+        tostring(payload.Rating or "?"),
+        tostring(payload.Perfect == true),
+        tostring(payload.Streak or 0)
+    ))
+    updateStatus()
+end
+
+local function clearJob(reason)
+    if state.order or state.route then
+        log("info", "Job cleared" .. (reason and (" (" .. reason .. ")") or ""))
+    end
+    state.order = nil
+    state.service = nil
+    state.twoLeg = false
+    state.route = nil
+    state.waypoints = {}
+    state.routeSig = nil
+    state.routeTargetId = nil
+    state.routeTargetName = nil
+    state.routeDistance = nil
+    state.arrived = false
+    state.wpIndex = 1
+    state.stuckSince = nil
+    state.reverseUntil = 0
+    state.lastDialogueKey = nil
+    state.shopPhase = nil
+    state.shopFinishAt = nil
+    state.shopPath = nil
+    state.shopNpc = nil
+    state.autoPick = nil
+    state.autoCandidate = nil
+end
+
+function scheduleAccept(order)
+    if not CFG.enabled or not CFG.autoAccept then
+        return
+    end
+    if type(order) ~= "table" or order.OrderId == nil then
+        return
+    end
+    local id = tostring(order.OrderId)
+    if state.lastAcceptOrderId == id then
+        return
+    end
+    state.lastAcceptOrderId = id
+    local started = os.clock()
+
+    local function fire()
+        if not CFG.enabled then
+            return
+        end
+        if state.jobState ~= "OfferPending" then
+            log("info", "Offer " .. id .. " no longer pending - skipped")
+            return
+        end
+        if state.order and tostring(state.order.OrderId) ~= id then
+            return
+        end
+        if CFG.autoMount and not state.seated and (os.clock() - started) < 3 then
+            task.delay(0.35, fire)
+            return
+        end
+        state.acceptedOrderId = id
+        invokeAction("AcceptOffer", { OrderId = id })
+    end
+
+    log("action", string.format(
+        "Offer %s%s - accepting in %.1fs",
+        id,
+        (CFG.autoMount and not state.seated) and " (after mount)" or "",
+        CFG.acceptDelay
+    ))
+    task.delay(CFG.acceptDelay, fire)
+end
+
+function applyState(snapshot)
+    if type(snapshot) ~= "table" then
+        return
+    end
+    state.full = snapshot
+    local prevJob = state.jobState
+
+    if type(snapshot.JobState) == "string" then
+        state.jobState = snapshot.JobState
+    end
+    if type(snapshot.Availability) == "string" then
+        if snapshot.Availability ~= state.availability then
+            log("info", "Availability -> " .. tostring(snapshot.Availability))
+        end
+        state.availability = snapshot.Availability
+        if snapshot.Availability == "Online" then
+            state.onlineAttempts = 0
+            state.nextOnlineAt = 0
+            state.onlineGaveUp = false
+        end
+    end
+    if type(snapshot.Profile) == "table" then
+        state.profile = snapshot.Profile
+    end
+
+    local idle = (state.jobState == "Idle" or state.jobState == "None" or state.jobState == "Completed")
+    local order = snapshot.CurrentOrder
+
+    if type(order) == "table" then
+        local firstTime = not state.order or tostring(state.order.OrderId) ~= tostring(order.OrderId)
+        state.order = order
+        state.service, state.twoLeg = classifyOrder(order)
+        if firstTime then
+            state.wpIndex = 1
+            state.arrived = false
+            state.spawnAttempts = 0
+            state.lastDialogueKey = nil
+            state.stuckSince = nil
+            state.reverseUntil = 0
+            state.autoPick = nil
+            state.autoCandidate = nil
+            state.autoCheckAt = 0
+            state.autoSamplePos = nil
+            state.probeOrderId = nil
+            state.debugAt = 0
+            state.shopPhase = nil
+            state.shopFinishAt = nil
+            state.shopPath = nil
+            state.shopNpc = nil
+            log("info", string.format(
+                "Order %s  %s%s",
+                tostring(order.OrderId),
+                tostring(state.service),
+                state.twoLeg and " (multi-leg)" or ""
+            ))
+        end
+    elseif idle then
+        clearJob("idle")
+    end
+
+    if type(snapshot.ActiveRoute) == "table" and not idle then
+        setRoute(snapshot.ActiveRoute)
+    end
+
+    if state.jobState == "OfferPending" and type(state.order) == "table" then
+        scheduleAccept(state.order)
+    end
+
+    if prevJob ~= state.jobState then
+        log("info", "Job state -> " .. tostring(state.jobState))
+        if state.jobState == "ToPickup" or state.jobState == "ToDropoff" then
+            state.arrived = false
+            state.stuckSince = nil
+            state.reverseUntil = 0
+        end
+    end
+end
+
+-- ================================================================
+-- Mounting
+-- ================================================================
+local OWNER_ATTRS = {
+    "OwnerUserId",
+    "DriverUserId",
+    "PlayerUserId",
+    "OwnerId",
+    "OwnerName",
+    "Owner",
+}
+
+local function modelOwnerMatches(model)
+    if not model then
+        return false
+    end
+    for i = 1, #OWNER_ATTRS do
+        local v = model:GetAttribute(OWNER_ATTRS[i])
+        if v == LocalPlayer.UserId or v == LocalPlayer.Name then
+            return true
+        end
+    end
+    if model.Name:find(LocalPlayer.Name, 1, true) then
+        return true
+    end
+    return false
+end
+
+local function modelHasForeignOwner(model)
+    if not model then
+        return false
+    end
+    if modelOwnerMatches(model) then
+        return false
+    end
+    for i = 1, #OWNER_ATTRS do
+        if model:GetAttribute(OWNER_ATTRS[i]) ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+local function findSeat(nearOnly)
+    local rig = getRig()
+    if not rig then
+        return nil, nil
+    end
+    local pos = rig.root.Position
+    local bestMine, bestMineD = nil, nil
+    local bestNear, bestNearD = nil, nil
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("VehicleSeat") and inst.Occupant == nil and inst.Disabled ~= true then
+            local model = inst:FindFirstAncestorOfClass("Model")
+            local d = (inst.Position - pos).Magnitude
+            if modelOwnerMatches(model) then
+                if not bestMineD or d < bestMineD then
+                    bestMine, bestMineD = inst, d
+                end
+            elseif nearOnly and d <= 30 and not modelHasForeignOwner(model) then
+                if not bestNearD or d < bestNearD then
+                    bestNear, bestNearD = inst, d
+                end
+            end
+        end
+    end
+    if bestMine then
+        return bestMine, bestMineD
+    end
+    return bestNear, bestNearD
+end
+
+local function sitIn(seat, rig)
+    if not seat or not seat.Parent or not rig or not rig.hum then
+        return false
+    end
+    local ok = pcall(function()
+        seat:Sit(rig.hum)
+    end)
+    if ok then
+        state.mySeat = seat
+        log("action", "Mounting " .. seat:GetFullName())
+        return true
+    end
+    pcall(function()
+        rig.hum:MoveTo(seat.Position)
+    end)
+    return false
+end
+
+local function snapshotSeats()
+    local t = {}
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("VehicleSeat") then
+            t[inst] = true
+        end
+    end
+    return t
+end
+
+local function findNewSeat(baseline)
+    local rig = getRig()
+    if not rig then
+        return nil
+    end
+    local pos = rig.root.Position
+    local best, bestD = nil, nil
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("VehicleSeat") and not baseline[inst]
+            and inst.Occupant == nil and inst.Disabled ~= true then
+            local d = (inst.Position - pos).Magnitude
+            if not bestD or d < bestD then
+                best, bestD = inst, d
+            end
+        end
+    end
+    return best
+end
+
+function tryMount()
+    local rig = getRig()
+    if not rig or rig.seated then
+        state.spawnAttempts = 0
+        state.mountWarned = false
+        return
+    end
+    local now = os.clock()
+    if now < state.nextMountAt then
+        return
+    end
+    state.nextMountAt = now + 6
+
+    local seat = state.mySeat
+    if seat and seat.Parent and seat.Occupant == nil then
+        if sitIn(seat, rig) then
+            return
+        end
+    end
+
+    local found = findSeat(true)
+    if found and sitIn(found, rig) then
+        return
+    end
+
+    if state.spawnAttempts < 2 then
+        state.spawnAttempts = state.spawnAttempts + 1
+        log("action", "SpawnMotor (attempt " .. state.spawnAttempts .. ")")
+        local baseline = snapshotSeats()
+        task.spawn(function()
+            invokeAction("SpawnMotor", {})
+        end)
+        task.delay(1.2, function()
+            if not CFG.enabled or state.dead then
+                return
+            end
+            local r = getRig()
+            if r and not r.seated then
+                local s = findNewSeat(baseline) or findSeat(true)
+                if s then
+                    sitIn(s, r)
+                end
+            end
+        end)
+    elseif not state.mountWarned then
+        state.mountWarned = true
+        log("warn", "Could not mount: no owned/new VehicleSeat found. Check Auto Mount / seat detection.")
+    end
+end
+
+-- ================================================================
+-- Merchant pickup (dismount + walk to cashier + remount)
+-- ================================================================
+local function instancePos(inst)
+    if not inst then
+        return nil
+    end
+    if inst:IsA("Model") then
+        return inst:GetPivot().Position
+    elseif inst:IsA("BasePart") then
+        return inst.Position
+    elseif inst:IsA("Attachment") then
+        return inst.WorldPosition
+    end
+    return nil
+end
+
+local function findShopNpc()
+    local runtime = workspace:FindFirstChild("RojekRuntime")
+    local staff = runtime and runtime:FindFirstChild("ShopStaff")
+    local rig = getRig()
+    local pos = rig and rig.root.Position or nil
+    local want = tostring(state.routeTargetId or "")
+
+    if staff then
+        local best, bestScore, bestDist = nil, -1, math.huge
+        for _, inst in ipairs(staff:GetDescendants()) do
+            local p = instancePos(inst)
+            if p then
+                local name = inst.Name
+                local score = 0
+                if want ~= "" and name:find(want, 1, true) then
+                    score = 10
+                elseif name:lower():find("cashier") then
+                    score = 3
+                elseif name:lower():find("kasir") then
+                    score = 3
+                elseif name:lower():find("staff") then
+                    score = 1
+                end
+                if score > 0 then
+                    local d = pos and (p - pos).Magnitude or 0
+                    if score > bestScore or (score == bestScore and d < bestDist) then
+                        best, bestScore, bestDist = inst, score, d
+                    end
+                end
+            end
+        end
+        if best then
+            return best
+        end
+    end
+
+    -- Sender/customer pickup (Rosend and similar): the customer model
+    -- name contains the order id, e.g. Customer_<uid>_<OrderId>.
+    local customers = runtime and runtime:FindFirstChild("Customers")
+    local orderId = state.order and tostring(state.order.OrderId or "") or ""
+    if customers then
+        for _, inst in ipairs(customers:GetDescendants()) do
+            if inst:IsA("Model") and orderId ~= "" and inst.Name:find(orderId, 1, true) then
+                return inst
+            end
+        end
+        local best, bestD = nil, nil
+        if state.route then
+            local targetPos = state.route.TargetPosition
+            if typeof(targetPos) == "Vector3" then
+                for _, inst in ipairs(customers:GetDescendants()) do
+                    if inst:IsA("Model") then
+                        local p = instancePos(inst)
+                        if p then
+                            local d = (p - targetPos).Magnitude
+                            if d <= 40 and (not bestD or d < bestD) then
+                                best, bestD = inst, d
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if best then
+            return best
+        end
+    end
+    return nil
+end
+
+local function requestShopPath(rig, npcPos)
+    if state.shopPathBusy then
+        return
+    end
+    state.shopPathBusy = true
+    state.shopPathAt = os.clock() + 3
+    local from = rig.root.Position
+    task.spawn(function()
+        local path = PathfindingService:CreatePath({
+            AgentRadius = 2.2,
+            AgentHeight = 5,
+            AgentCanJump = true,
+            AgentJumpHeight = 7,
+            AgentMaxSlope = 45,
+        })
+        local ok = pcall(function()
+            path:ComputeAsync(from, npcPos)
+        end)
+        if ok and path.Status == Enum.PathStatus.Success then
+            state.shopPath = path:GetWaypoints()
+        else
+            state.shopPath = { { Position = npcPos, Action = Enum.PathWaypointAction.Walk } }
+        end
+        state.shopPathIndex = 2
+        state.shopLastMove = nil
+        state.shopPathBusy = false
+    end)
+end
+
+local function beginShopSequence(rig)
+    if state.shopPhase or not CFG.autoShop then
+        return
+    end
+    state.shopPhase = "Dismounting"
+    state.shopStartedAt = os.clock()
+    state.shopNpc = nil
+    state.shopPath = nil
+    state.shopWarned = false
+    state.shopRetryAt = 0
+    state.shopFinishAt = nil
+    state.shopTalkAt = 0
+    log("action", "Merchant leg: dismounting to collect the order")
+    task.spawn(function()
+        invokeAction("DismountMotor", {})
+    end)
+    task.delay(0.8, function()
+        if state.dead or not CFG.enabled then
+            return
+        end
+        if state.shopPhase ~= "Dismounting" then
+            return
+        end
+        local r = getRig()
+        if r and r.seated then
+            pcall(function()
+                r.hum.Sit = false
+                r.hum.Jump = true
+            end)
+        end
+        if state.shopPhase == "Dismounting" then
+            state.shopPhase = "Walking"
+            state.shopNpcScanAt = 0
+        end
+    end)
+end
+function updateShop(rig)
+    if not state.shopPhase then
+        return
+    end
+    local now = os.clock()
+
+    if state.shopFinishAt and now >= state.shopFinishAt then
+        state.shopPhase = nil
+        state.shopFinishAt = nil
+        state.shopPath = nil
+        state.shopNpc = nil
+        state.nextMountAt = 0
+        state.spawnAttempts = 0
+        log("action", "Shop pickup complete - remounting")
+        return
+    end
+
+    if state.shopPhase == "Dismounting" then
+        if now - state.shopStartedAt > 1.0 then
+            state.shopPhase = "Walking"
+        end
+        return
+    end
+    if state.shopPhase == "Talking" then
+        if state.shopTalkAt == 0 then
+            state.shopTalkAt = now
+        end
+        local npc = state.shopNpc
+        local npcPos = npc and instancePos(npc)
+        if npcPos then
+            local d = (rig.root.Position - npcPos).Magnitude
+            if d > 3.5 then
+                rig.hum:MoveTo(npcPos)
+            end
+        end
+        -- Trigger a physical ProximityPrompt if the cashier uses one.
+        if npc and now >= state.shopPromptAt then
+            state.shopPromptAt = now + 1.5
+            local prompt = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if prompt and prompt.Enabled then
+                pcall(function()
+                    prompt:InputHoldBegin()
+                    task.delay(0.2, function()
+                        pcall(function()
+                            prompt:InputHoldEnd()
+                        end)
+                    end)
+                end)
+            end
+        end
+        if now - state.shopTalkAt > 12 and not state.shopWarned then
+            state.shopWarned = true
+            log("warn", "No cashier dialogue after 12s - check the NPC position")
+        end
+        return
+    end
+
+    if not rig then
+        return
+    end
+    if rig.seated then
+        if now - state.shopRetryAt > 1.5 then
+            state.shopRetryAt = now
+            pcall(function()
+                rig.hum.Sit = false
+                rig.hum.Jump = true
+            end)
+        end
+        return
+    end
+
+    if now >= state.shopNpcScanAt then
+        state.shopNpcScanAt = now + 3
+        local npc = findShopNpc()
+        if npc then
+            state.shopNpc = npc
+            state.shopWarned = false
+            state.shopLastMove = nil
+        elseif not state.shopWarned and now - state.shopStartedAt > 12 then
+            state.shopWarned = true
+            log("warn", "No ShopStaff cashier found - waiting for dialogue")
+        end
+    end
+
+    local npc = state.shopNpc
+    if not npc or not npc.Parent then
+        return
+    end
+    local npcPos = instancePos(npc)
+    if not npcPos then
+        return
+    end
+    local d = (rig.root.Position - npcPos).Magnitude
+    if d <= 6 then
+        state.shopPhase = "Talking"
+        state.shopTalkAt = now
+        state.shopPromptAt = 0
+        state.shopWarned = false
+        pcall(function()
+            rig.hum:MoveTo(rig.root.Position)
+        end)
+        log("action", "At cashier - waiting for handover dialogue")
+        return
+    end
+
+    if now >= state.shopPathAt then
+        requestShopPath(rig, npcPos)
+    end
+    local wps = state.shopPath
+    if type(wps) == "table" and #wps > 0 then
+        local idx = math.clamp(state.shopPathIndex, 1, #wps)
+        local wp = wps[idx]
+        while wp and (rig.root.Position - wp.Position).Magnitude <= 3.5 and idx < #wps do
+            idx = idx + 1
+            wp = wps[idx]
+        end
+        state.shopPathIndex = idx
+        if wp then
+            if not state.shopLastMove or (state.shopLastMove - wp.Position).Magnitude > 1 then
+                state.shopLastMove = wp.Position
+                rig.hum:MoveTo(wp.Position)
+            end
+        end
+    end
+end
+
+-- ================================================================
+-- Driving
+-- ================================================================
+local function autoCandidateStep(mode)
+    if mode == "Seat" then
+        return "Velocity"
+    elseif mode == "Velocity" then
+        return "CFrame"
+    end
+    return nil
+end
+
+function driveTick(dt, rig)
+    if not CFG.autoDrive or CFG.driverMode == "None" or state.arrived then
+        return
+    end
+    if not state.order then
+        state.driveReason = "no order"
+        return
+    end
+    if state.jobState == "OfferPending" and state.acceptedOrderId ~= tostring(state.order.OrderId) then
+        state.driveReason = "offer not accepted yet"
+        return
+    end
+    local wps = state.waypoints
+    if type(wps) ~= "table" or #wps == 0 then
+        state.driveReason = "no route from server yet"
+        return
+    end
+
+    local now = os.clock()
+    if state.probeOrderId ~= tostring(state.order.OrderId) then
+        state.probeOrderId = tostring(state.order.OrderId)
+        log("info", string.format(
+            "Drive probe: seat=%s root=%s anchored=%s owner=%s mode=%s",
+            rig.seat and rig.seat:GetFullName() or "none",
+            rig.root and rig.root.Name or "none",
+            tostring(rig.root and rig.root.Anchored),
+            rootOwnerName(rig.root),
+            CFG.driverMode
+        ))
+    end
+
+    local pos = rig.root.Position
+    local idx = math.clamp(state.wpIndex or 1, 1, #wps)
+    local target = wps[idx]
+    local d = flatDist(pos, target)
+    while d <= CFG.waypointRadius and idx < #wps do
+        idx = idx + 1
+        target = wps[idx]
+        d = flatDist(pos, target)
+    end
+    state.wpIndex = idx
+
+    local isFinal = (idx == #wps)
+    if isFinal and d <= CFG.arriveRadius then
+        state.arrived = true
+        state.arrivedAt = now
+        state.stuckSince = nil
+        state.driveReason = "arrived at " .. tostring(state.routeTargetName or "target")
+        stopMotion(rig)
+        log("action", "Arrived at " .. tostring(state.routeTargetName or "target") ..
+            (describeLeg(state.route) ~= "" and (" (" .. describeLeg(state.route) .. ")") or ""))
+        if isMerchantRoute(state.route) then
+            beginShopSequence(rig)
+        end
+        return
+    end
+
+    local aim = Vector3.new(target.X, pos.Y, target.Z)
+    local delta = aim - pos
+    delta = Vector3.new(delta.X, 0, delta.Z)
+    local dist = delta.Magnitude
+    if dist < 0.05 then
+        return
+    end
+    local dir = delta.Unit
+
+    local desiredSpeed = CFG.speed
+    if isFinal then
+        desiredSpeed = math.min(desiredSpeed, math.max(10, dist * 1.4))
+    end
+    if idx < #wps then
+        local a = flatDir(pos, target)
+        local b = flatDir(target, wps[idx + 1])
+        if a:Dot(b) < 0.35 then
+            desiredSpeed = math.min(desiredSpeed, 24)
+        end
+    end
+
+    -- Auto driver selection: Seat -> Velocity -> CFrame, locked once moving.
+    local mode = CFG.driverMode
+    local autoSelecting = (CFG.driverMode == "Auto" and not state.autoPick)
+    if mode == "Auto" then
+        if rig.seated then
+            if not state.autoPick then
+                if not state.autoCandidate then
+                    state.autoCandidate = (rig.seat and rig.seat:IsA("VehicleSeat")) and "Seat" or "Velocity"
+                    state.autoCheckAt = now + 2
+                    state.autoSamplePos = rig.root.Position
+                    state.autoSampleWp = state.wpIndex
+                    log("info", "Auto drive: trying " .. state.autoCandidate)
+                elseif now >= state.autoCheckAt then
+                    local moved = state.autoSamplePos and flatDist(state.autoSamplePos, rig.root.Position) or 0
+                    local advanced = (state.wpIndex or 0) ~= (state.autoSampleWp or 0)
+                    if moved >= 2.5 or advanced then
+                        state.autoPick = state.autoCandidate
+                        log("action", "Auto drive locked: " .. state.autoPick)
+                    else
+                        local nextMode = autoCandidateStep(state.autoCandidate)
+                        if nextMode then
+                            log("warn", "Auto drive: no movement on " .. state.autoCandidate .. ", trying " .. nextMode)
+                            state.autoCandidate = nextMode
+                            state.autoCheckAt = now + 2
+                            state.autoSamplePos = rig.root.Position
+                            state.autoSampleWp = state.wpIndex
+                            state.stuckSince = nil
+                            state.reverseUntil = 0
+                            clearAlign()
+                        else
+                            state.autoPick = "CFrame"
+                            log("warn", "Auto drive: no mode confirmed - check anchored/owner in diagnostics")
+                        end
+                    end
+                end
+                mode = state.autoCandidate
+            else
+                mode = state.autoPick
+            end
+        else
+            mode = "Humanoid"
+        end
+    end
+
+    if now < state.reverseUntil then
+        if rig.seated then
+            setVelocity(rig, -dir, 10, dt)
+        elseif rig.hum then
+            rig.hum:MoveTo(pos - dir * 8)
+        end
+        return
+    end
+
+    if not rig.seated then
+        state.driveReason = "on foot -> " .. mode
+        if rig.hum then
+            rig.hum:MoveTo(aim)
+        end
+    elseif mode == "Seat" then
+        state.driveReason = string.format("Seat wp %d/%d d=%.0f", idx, #wps, d)
+        if rig.seat and rig.seat:IsA("VehicleSeat") then
+            steerSeat(rig.seat, dir, desiredSpeed)
+        else
+            setVelocity(rig, dir, desiredSpeed, dt)
+        end
+    elseif mode == "CFrame" then
+        state.driveReason = string.format("CFrame wp %d/%d d=%.0f", idx, #wps, d)
+        cframeDrive(rig, dir, desiredSpeed, dt)
+    elseif mode == "Humanoid" then
+        state.driveReason = string.format("Humanoid wp %d/%d d=%.0f", idx, #wps, d)
+        if rig.hum then
+            rig.hum:MoveTo(aim)
+        end
+    else
+        state.driveReason = string.format("Velocity wp %d/%d d=%.0f", idx, #wps, d)
+        applyAlign(rig, dir)
+        setVelocity(rig, dir, desiredSpeed, dt)
+    end
+
+    -- Stuck detection (not meaningful for CFrame or while Auto is testing modes).
+    if rig.seated and mode ~= "CFrame" and not autoSelecting then
+        local v = rig.root.AssemblyLinearVelocity
+        local horiz = math.sqrt(v.X * v.X + v.Z * v.Z)
+        if horiz < 2.5 and desiredSpeed > 5 then
+            state.stuckSince = state.stuckSince or now
+            if now - state.stuckSince > 2.5 then
+                state.stuckSince = nil
+                state.reverseUntil = now + 0.7
+                log("warn", "Stuck - reversing")
+            end
+        else
+            state.stuckSince = nil
+        end
+    end
+
+    if CFG.debug and now >= state.debugAt then
+        state.debugAt = now + 2
+        local v = rig.root.AssemblyLinearVelocity
+        local horiz = math.sqrt(v.X * v.X + v.Z * v.Z)
+        log("info", string.format(
+            "Drive[%s] wp %d/%d d=%.0f vel=%.1f seat=%s anchored=%s",
+            tostring(mode),
+            idx,
+            #wps,
+            d,
+            horiz,
+            tostring(rig.seated),
+            tostring(rig.root.Anchored)
+        ))
+    end
+end
+
+-- ================================================================
+-- Status panel
+-- ================================================================
+function updateStatus()
+    if state.dead then
+        return
+    end
+    local rig = getRig()
+    local speed = 0
+    if rig and rig.root then
+        local v = rig.root.AssemblyLinearVelocity
+        speed = math.sqrt(v.X * v.X + v.Z * v.Z)
+    end
+
+    local label, color
+    if not CFG.enabled then
+        label, color = "PAUSED", C.muted
+    elseif state.shopPhase then
+        label, color = "SHOP - " .. state.shopPhase:upper(), C.warn
+    elseif state.jobState == "OfferPending" then
+        label, color = "OFFER PENDING", C.warn
+    elseif state.jobState == "ToPickup" then
+        label, color = state.arrived and "WAITING AT PICKUP" or "EN ROUTE - PICKUP", C.accent
+    elseif state.jobState == "ToDropoff" then
+        label, color = state.arrived and "WAITING AT DROPOFF" or "EN ROUTE - DROPOFF", C.accent
+    elseif state.jobState == "Idle" or state.jobState == "None" then
+        label, color = "WAITING FOR OFFER", C.info
+    else
+        label, color = tostring(state.jobState):gsub("_", " "):upper(), C.accent
+    end
+
+    stateLabel.Text = "<font color='#" .. hex(color) .. "'>o</font>  " .. esc(label)
+    subtitle.Text = "v0.2  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
+
+    local wpTotal = #state.waypoints
+    local left = 0
+    if rig and wpTotal > 0 then
+        left = remainingDistance(rig.root.Position, state.waypoints, state.wpIndex)
+    end
+
+    metaLabel.Text = table.concat({
+        kv("Job", state.jobState),
+        kv("Svc", (state.service or "-") .. (state.twoLeg and "+" or "")),
+        kv("Avail", state.availability),
+        kv("Seat", rig and rig.seated and "yes" or "no"),
+        kv("Spd", string.format("%.0f", speed)),
+    }, "  ")
+
+    targetLabel.Text = table.concat({
+        kv("Target", state.routeTargetName or "-"),
+        kv("Leg", describeLeg(state.route) ~= "" and describeLeg(state.route) or "-"),
+        kv("Left", string.format("%.0f", left) .. " st"),
+        kv("WP", string.format("%d/%d", math.min(state.wpIndex or 0, wpTotal), wpTotal)),
+    }, "  ")
+
+    local r = state.lastReward
+    rewardLabel.Text = table.concat({
+        kv("Reward", r
+            and (string.format("Rp %s (x2 %s)", commas(r.Amount or 0), commas(r.DoublePayAmount or 0))
+                .. (r.Perfect and " perf" or ""))
+            or "-"),
+        kv("Done", tostring(state.completed or 0)),
+    }, "  ")
+
+    driveLabel.Text = kv("Drive", state.driveReason or "-")
+
+    local mode = CFG.driverMode
+    if mode == "Auto" then
+        mode = state.autoPick or state.autoCandidate or "Auto"
+    end
+    local anchored = rig and rig.root and tostring(rig.root.Anchored) or "-"
+    local owner = rig and rig.root and rootOwnerName(rig.root) or "-"
+    diagLabel.Text = table.concat({
+        kv("seat", rig and rig.seated and "yes" or "no") .. "  " .. kv("mode", mode) .. "  " .. kv("anch", anchored),
+        kv("wp", string.format("%d/%d", math.min(state.wpIndex or 0, wpTotal), wpTotal)) .. "  " ..
+            kv("left", string.format("%.0f", left)) .. "  " .. kv("vel", string.format("%.1f", speed)),
+        kv("owner", owner) .. "  " .. kv("shop", state.shopPhase or "-"),
+        kv("drive", state.driveReason or "-"),
+    }, "\n")
+end
+
+-- ================================================================
+-- Hooks
+-- ================================================================
+log("info", "Resolving remotes...")
+local remotesOk = resolveRemotes()
+if not remotesOk then
+    log("warn", "Some remotes are unavailable - check the game/place.")
+end
+
+if R.StateSync then
+    on(R.StateSync.OnClientEvent, function(payload)
+        applyState(payload)
+    end)
+end
+if R.RouteUpdate then
+    on(R.RouteUpdate.OnClientEvent, function(payload)
+        setRoute(payload)
+    end)
+end
+if R.Dialogue then
+    on(R.Dialogue.OnClientEvent, function(payload)
+        handleDialogue(payload)
+    end)
+end
+if R.RewardFx then
+    on(R.RewardFx.OnClientEvent, function(payload)
+        handleReward(payload)
+    end)
+end
+if R.Notification then
+    on(R.Notification.OnClientEvent, function(payload)
+        if type(payload) == "table" and payload.Message then
+            log("info", "Notif: " .. tostring(payload.Message))
+        end
+    end)
+end
+
+-- ================================================================
+-- Initial state + main loop
+-- ================================================================
+function pullInitialState()
+    if not R.GetInitialState or state.pulling then
+        return
+    end
+    state.pulling = true
+    task.spawn(function()
+        local ok, res = pcall(function()
+            return R.GetInitialState:InvokeServer()
+        end)
+        state.pulling = false
+        if ok and type(res) == "table" then
+            state.initialLoaded = true
+            applyState(res)
+            log("info", "Initial state loaded")
+        else
+            log("warn", "GetInitialState failed: " .. tostring(res))
+        end
+    end)
+end
+
+local mountAcc = 0
+local uiAcc = 0
+
+on(RunService.Heartbeat, function(dt)
+    uiAcc = uiAcc + dt
+    if uiAcc >= 0.25 then
+        uiAcc = 0
+        updateStatus()
+    end
+    if not CFG.enabled then
+        return
+    end
+
+    if CFG.autoOnline and not CFG.dryRun then
+        ensureOnline(false)
+    end
+
+    local rig = getRig()
+    if not rig then
+        state.seated = false
+        return
+    end
+    state.seated = rig.seated
+
+    local shopActive = state.shopPhase ~= nil
+    if shopActive then
+        updateShop(rig)
+    end
+
+    if not rig.seated and CFG.autoMount and not state.shopPhase then
+        mountAcc = mountAcc + dt
+        if mountAcc >= 0.5 then
+            mountAcc = 0
+            tryMount()
+        end
+    end
+
+    if state.shopPhase then
+        return
+    end
+
+    if CFG.autoDrive and CFG.driverMode ~= "None" then
+        if state.arrived then
+            -- Do not cancel a mount walk with an on-foot MoveTo.
+            if rig.seated or not CFG.autoMount then
+                stopMotion(rig)
+            end
+        else
+            driveTick(dt, rig)
+        end
+    end
+end)
+
+on(UserInputService.InputBegan, function(input, gameProcessed)
+    if gameProcessed then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        setMinimized(not minimized)
+    end
+end)
+
+-- ================================================================
+-- Teardown
+-- ================================================================
+function destroy()
+    CFG.enabled = false
+    state.dead = true
+    local rig = getRig()
+    if rig then
+        stopMotion(rig)
+    end
+    clearAlign()
+    for i = 1, #connections do
+        pcall(function()
+            connections[i]:Disconnect()
+        end)
+    end
+    connections = {}
+    if dragChangedConn then
+        pcall(function()
+            dragChangedConn:Disconnect()
+        end)
+    end
+    if viewportConn then
+        pcall(function()
+            viewportConn:Disconnect()
+        end)
+    end
+    if currentCameraConn then
+        pcall(function()
+            currentCameraConn:Disconnect()
+        end)
+    end
+    if screen then
+        pcall(function()
+            screen:Destroy()
+        end)
+    end
+    _G.RojekAuto = nil
+end
+
+_G.RojekAuto = {
+    Destroy = destroy,
+    Config = CFG,
+    State = state,
+}
+
+updateStatus()
+log("info", "Rojek AutoPilot v0.2 loaded. Master OFF. RightShift hides the panel.")
+log("info", "Dry Run is ON - only state reads until you turn it off.")
+log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
