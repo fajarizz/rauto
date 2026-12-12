@@ -1300,7 +1300,14 @@ state.buildStockView(logCard)
 
 state.refreshStockView = function(force)
     if state.stockRefreshBusy then
-        return
+        if os.clock() - (state.stockRefreshStartedAt or 0) > 10 then
+            state.stockRefreshBusy = false
+            if state.stockStatus then
+                state.stockStatus.Text = "Snapshot timeout - retrying"
+            end
+        else
+            return
+        end
     end
     local now = os.clock()
     if not force and state.leftTab ~= "stock" then
@@ -1312,6 +1319,7 @@ state.refreshStockView = function(force)
     state.stockDirty = false
     state.stockNextRefreshAt = now + 5
     state.stockRefreshBusy = true
+    state.stockRefreshStartedAt = now
     task.spawn(function()
         if not R.CityExchange then
             state.stockRefreshBusy = false
@@ -1330,16 +1338,32 @@ state.refreshStockView = function(force)
             local wait = state.stockWaiting and state.nextExchangeWait
                 and state.nextExchangeWait(snap) or nil
             state.stockNextRefreshAt = os.clock() + (wait or 2)
+            if state.stockWaiting and not state.stockWaitLogged then
+                state.stockWaitLogged = true
+                log("info", "Exchange snapshot wait"
+                    .. (wait and string.format(" %.1fs", wait) or "")
+                    .. " - " .. summarizeResult(snap))
+            end
             if state.stockStatus then
-                state.stockStatus.Text = state.stockWaiting
-                    and (wait and string.format("Waiting %.1fs for the next update...", wait)
-                        or "Waiting for the next update...")
-                    or ("Snapshot: " .. summarizeResult(snap))
+                if state.stockWaiting then
+                    if state.exchangeSnapshot then
+                        state.stockStatus.Text = wait
+                            and string.format("Live - next update in %.1fs", wait)
+                            or "Live - waiting for next update"
+                    else
+                        state.stockStatus.Text = wait
+                            and string.format("Waiting %.1fs for first update...", wait)
+                            or "Waiting for first update..."
+                    end
+                else
+                    state.stockStatus.Text = "Snapshot: " .. summarizeResult(snap)
+                end
             end
             return
         end
         state.stockNextRefreshAt = os.clock()
             + ((state.nextExchangeWait and state.nextExchangeWait(snap)) or 4)
+        state.stockWaitLogged = false
         if state.stockWaiting and state.stockStatus and not state.stockTradeBusy then
             state.stockStatus.Text = "Ready"
         end
@@ -2436,14 +2460,22 @@ end
 
 local function exchangeTick()
     if not (CFG.exchangeAuto or CFG.exchangeAutoDeposit or CFG.exchangeLimitArmed)
-        or state.exchangeBusy or state.dead then
+        or state.dead then
         return
+    end
+    if state.exchangeBusy then
+        if os.clock() - (state.exchangeStartedAt or 0) > 10 then
+            state.exchangeBusy = false
+        else
+            return
+        end
     end
     local now = os.clock()
     if now < state.exchangeNextAt then
         return
     end
     state.exchangeBusy = true
+    state.exchangeStartedAt = now
     state.exchangeNextAt = now + 6
     task.spawn(function()
         if not R.CityExchange then
@@ -5989,6 +6021,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.38: Stock tab with manual buy/sell and limit buy.")
+log("info", "Build 0.4.39: stock refresh follows server NextUpdate; Wait-lock fixed.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
