@@ -110,6 +110,7 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 | Mount fail | Check log for seat detection; add the real owner attribute to `OWNER_ATTRS` |
 | Bike moves oddly on CFrame | Use `Velocity`/`Seat`, or keep `Auto` and inspect which mode locked |
 | Smashing into buildings / stopping mid-route | Switch Driver mode to `Teleport` (or `Fly`) |
+| Fly/Teleport arrives but customer won't board | Keep **Auto Mount** ON; on arrival the script clears the old seat and calls `SpawnMotor` to put a bike at the pickup |
 | Stops short of trigger | Lower `CFG.arriveRadius` (default 8) |
 | Cashier not found | Check the NPC's actual parent/name; adjust `findShopNpc` |
 | No online | Press `online`; inspect the `SetOnline ->` response in the log |
@@ -118,7 +119,7 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 ## Caveats
 
 - No route is computed locally; the script only follows server waypoints.
-- `Fly`/`Teleport` move your character, not the bike. For Rojek pickups the customer may still board based on player proximity, but if the game requires the actual bike at the customer, these modes can break that leg. Deliveries (Rofood/Rosend/Romart) are the best fit because the merchant leg already happens on foot.
+- `Fly`/`Teleport` move your character, not the bike. On arrival the script clears the stale seat and calls `SpawnMotor` again, so a bike is recalled/spawned at the destination before a Rojek pickup boards. If the server refuses to move the old bike, that pickup can still break. Deliveries (Rofood/Rosend/Romart) are the best fit because the merchant leg already happens on foot.
 - `Fly`/`Teleport`/`CFrame` bypass collisions and are the riskiest movement layers. Keep the speed reasonable (45 cap for Fly; 60-stud hops for Teleport) and test one order at a time.
 - `CFrame`/velocity overrides, flying, and forced seating may violate the game's rules or server validation.
 - The dismount/remount shop flow is inferred from your description plus the captured cashier dialogue; the NPC names/ranges may need small adjustments.

@@ -2267,10 +2267,15 @@ function tryMount()
     state.nextMountAt = now + 6
 
     local seat = state.mySeat
-    if seat and seat.Parent and seat.Occupant == nil then
+    if seat and seat.Parent and seat.Occupant == nil
+        and (seat.Position - rig.root.Position).Magnitude <= 30 then
         if sitIn(seat, rig) then
             return
         end
+    elseif seat and seat.Parent then
+        -- Bike was left behind by Fly/Teleport; do not yank the character
+        -- back to it. SpawnMotor below will recall/spawn one here instead.
+        state.mySeat = nil
     end
 
     local found = findSeat(true)
@@ -2649,6 +2654,11 @@ function driveTick(dt, rig)
         state.stuckSince = nil
         state.driveReason = "arrived at " .. tostring(state.routeTargetName or "target")
         stopMotion(rig)
+        -- Allow the next mount tick to recall/spawn the bike at this target
+        -- (needed for Rojek pickups after flying there on foot).
+        state.nextMountAt = 0
+        state.spawnAttempts = 0
+        state.mountWarned = false
         log("action", "Arrived at " .. tostring(state.routeTargetName or "target") ..
             (describeLeg(state.route) ~= "" and (" (" .. describeLeg(state.route) .. ")") or ""))
         if isMerchantRoute(state.route) then
@@ -2989,7 +2999,10 @@ on(RunService.Heartbeat, function(dt)
     local warpWanted = (CFG.driverMode == "Fly" or CFG.driverMode == "Teleport")
         or (state.autoPick == "Fly" or state.autoPick == "Teleport")
         or (state.autoCandidate == "Fly" or state.autoCandidate == "Teleport")
-    if not rig.seated and CFG.autoMount and not state.shopPhase and not warpWanted then
+    -- Suppress Auto Mount only while warping. Once arrived, let it run so a
+    -- bike is spawned/recalled at the destination for passenger pickups.
+    local warpActive = warpWanted and not state.arrived
+    if not rig.seated and CFG.autoMount and not state.shopPhase and not warpActive then
         mountAcc = mountAcc + dt
         if mountAcc >= 0.5 then
             mountAcc = 0
