@@ -881,13 +881,13 @@ controlsLayout.Parent = controls
 
 local gridHolder = make("Frame", {
     LayoutOrder = 1,
-    Size = UDim2.new(1, 0, 0, 155),
+    Size = UDim2.new(1, 0, 0, 164),
     BackgroundTransparency = 1,
 })
 gridHolder.Parent = controls
 local grid = make("UIGridLayout", {
-    CellSize = UDim2.new(0.5, -3, 0, 27),
-    CellPadding = UDim2.new(0, 6, 0, 5),
+    CellSize = UDim2.new(0.5, -3, 0, 24),
+    CellPadding = UDim2.new(0, 6, 0, 4),
     SortOrder = Enum.SortOrder.LayoutOrder,
 })
 grid.Parent = gridHolder
@@ -1071,6 +1071,17 @@ makeToggle(7, "Auto Drive", CFG.autoDrive, onDrive)
 makeToggle(8, "Auto Shop", CFG.autoShop, onShop)
 makeToggle(9, "Debug Drive", CFG.debug, onDebug)
 makeToggle(10, "Golden Only", CFG.goldenOnly, onGoldenOnly)
+state.exchangeToggle = makeToggle(11, "Exchange Auto", CFG.exchangeAuto, function(v)
+    CFG.exchangeAuto = v and true or false
+    if not CFG.exchangeAuto then
+        state.exchangeBusy = false
+    end
+    log("info", "Exchange auto trading " .. (CFG.exchangeAuto and "enabled" or "disabled"))
+end)
+state.depositToggle = makeToggle(12, "Auto Deposit", CFG.exchangeAutoDeposit, function(v)
+    CFG.exchangeAutoDeposit = v and true or false
+    log("info", "Exchange golden auto-deposit " .. (CFG.exchangeAutoDeposit and "enabled" or "disabled"))
+end)
 
 -- driver mode cycler
 local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Teleport", "Fly", "Humanoid", "None" }
@@ -5051,6 +5062,9 @@ _G.RojekAuto = {
             CFG.exchangeDepositRupiah = math.max(0, tonumber(amount) or 0)
         end
         CFG.exchangeAutoDeposit = true
+        if state.depositToggle then
+            state.depositToggle:Set(true, true)
+        end
         state.depositPending = true
         log("info", string.format(
             "Exchange deposit queued: %s Rupiah",
@@ -5058,8 +5072,14 @@ _G.RojekAuto = {
     end,
     ExchangeAuto = function(v, deposit)
         CFG.exchangeAuto = v and true or false
+        if state.exchangeToggle then
+            state.exchangeToggle:Set(CFG.exchangeAuto, true)
+        end
         if v and deposit ~= false then
             CFG.exchangeAutoDeposit = true
+            if state.depositToggle then
+                state.depositToggle:Set(true, true)
+            end
         end
         log("info", "Exchange auto " .. (CFG.exchangeAuto and "ON" or "OFF")
             .. " / deposit " .. (CFG.exchangeAutoDeposit and "ON" or "OFF"))
@@ -5073,6 +5093,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.36: GUI 'trade' button prints exchange sell/hold status.")
+log("info", "Build 0.4.37: GUI Exchange Auto and Auto Deposit toggles.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
