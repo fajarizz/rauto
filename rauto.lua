@@ -1582,6 +1582,17 @@ function ensureOnline(force)
     end
 end
 
+local function closeDialogueUI()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local gui = pg and pg:FindFirstChild("RojekDialogue")
+    local card = gui and gui:FindFirstChild("DialogueCard")
+    if card then
+        pcall(function()
+            card.Visible = false
+        end)
+    end
+end
+
 local function chooseDialogue(dialogueId, optionId)
     if CFG.dryRun then
         log("action", string.format("[dry] Dialogue:Choose(%s, %s)", tostring(dialogueId), tostring(optionId)))
@@ -1595,6 +1606,9 @@ local function chooseDialogue(dialogueId, optionId)
     end)
     if ok then
         log("action", string.format("Dialogue:Choose(%s, %s) sent", tostring(dialogueId), tostring(optionId)))
+        -- Firing the remote advances the server, but the client card can stay
+        -- open because the button's local close callback never ran.
+        closeDialogueUI()
     else
         log("error", "Dialogue:Choose failed: " .. tostring(err))
     end
@@ -2082,8 +2096,11 @@ function handleDialogue(payload)
                 task.wait(0.2)
             end
         end
-        chooseDialogue(payload.Id, pick.Id)
-        if state.shopPhase then
+        local sent = chooseDialogue(payload.Id, pick.Id)
+        if sent and state.shopPhase then
+            -- Stop the prompt scanner from reopening the same dialogue while
+            -- we wait for the server's next state.
+            state.shopPhase = "Finishing"
             state.shopFinishAt = os.clock() + 1.8
         end
     end)
@@ -2855,6 +2872,9 @@ function updateShop(rig)
         if now - state.shopStartedAt > 1.0 then
             state.shopPhase = "Walking"
         end
+        return
+    end
+    if state.shopPhase == "Finishing" then
         return
     end
     if state.shopPhase == "Talking" then
