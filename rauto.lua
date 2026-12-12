@@ -55,7 +55,7 @@ local CFG = {
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
     waypointRadius = 12,
-    arriveRadius = 8,
+    arriveRadius = 5,
     stabilize = true,
     steerInvert = false,
     maxLogEntries = 160,
@@ -74,6 +74,7 @@ local state = {
     routeSig = nil,
     routeTargetName = nil,
     routeTargetId = nil,
+    routeTargetPos = nil,
     routeDistance = nil,
     arrived = false,
     arrivedAt = nil,
@@ -509,8 +510,8 @@ end
 local win = make("Frame", {
     Name = "Window",
     Size = UDim2.fromOffset(WIN_W, WIN_H),
-    Position = UDim2.fromScale(0.5, 0.5),
-    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.new(0.5, 0, 0.5, -WIN_H / 2),
+    AnchorPoint = Vector2.new(0.5, 0),
     BackgroundColor3 = C.bg,
     BorderSizePixel = 0,
     Active = true,
@@ -524,6 +525,7 @@ stroke(win, C.line, 1)
 local uiScale = make("UIScale", { Scale = 1 })
 uiScale.Parent = win
 local viewportConn = nil
+local minimized = false
 local function fitWindow()
     local cam = workspace.CurrentCamera
     if not cam then
@@ -532,6 +534,10 @@ local function fitWindow()
     local vp = cam.ViewportSize
     local s = math.min(1, (vp.X - 24) / WIN_W, (vp.Y - 24) / WIN_H)
     uiScale.Scale = math.max(0.55, s)
+    if not minimized then
+        -- Top-anchored: the title bar stays put and the body opens downward.
+        win.Position = UDim2.new(0.5, 0, 0.5, -(WIN_H * uiScale.Scale) / 2)
+    end
 end
 local function watchCamera()
     if viewportConn then
@@ -1324,7 +1330,6 @@ onlineBtn.Activated:Connect(function()
 end)
 
 -- ---------- window behaviour ----------
-local minimized = false
 local function setMinimized(v)
     minimized = v
     body.Visible = not v
@@ -1825,6 +1830,7 @@ function setRoute(route)
     state.routeSig = sig
     state.routeTargetId = route.TargetLocationId
     state.routeTargetName = route.TargetName or route.TargetLocationId or "target"
+    state.routeTargetPos = typeof(route.TargetPosition) == "Vector3" and route.TargetPosition or nil
     state.routeDistance = tonumber(route.TotalDistanceStuds)
 
     -- Merchant pickup finished -> next leg arrived -> remount and drive.
@@ -1975,6 +1981,7 @@ function handleReward(payload)
     state.routeSig = nil
     state.routeTargetId = nil
     state.routeTargetName = nil
+    state.routeTargetPos = nil
     state.routeDistance = nil
     state.wpIndex = 1
     state.shopPhase = nil
@@ -2007,6 +2014,7 @@ local function clearJob(reason)
     state.routeSig = nil
     state.routeTargetId = nil
     state.routeTargetName = nil
+    state.routeTargetPos = nil
     state.routeDistance = nil
     state.arrived = false
     state.wpIndex = 1
@@ -2488,6 +2496,14 @@ local function beginShopSequence(rig)
     state.shopFinishAt = nil
     state.shopTalkAt = 0
     releaseKeys()
+    -- A stray grocery/shop panel can block the handover; close it first.
+    local gui = findRojekGui()
+    local bridge = gui and gui:FindFirstChild("ClientBridge")
+    if bridge and bridge:IsA("BindableFunction") then
+        pcall(function()
+            bridge:Invoke("CloseGameplayPanels")
+        end)
+    end
     log("action", "Merchant leg: dismounting to collect the order")
     task.spawn(function()
         invokeAction("DismountMotor", {})
@@ -2547,19 +2563,33 @@ function updateShop(rig)
                 rig.hum:MoveTo(npcPos)
             end
         end
-        -- Trigger a physical ProximityPrompt if the cashier uses one.
+        -- Only trigger a handover prompt. The cashier also exposes a shop/buy
+        -- prompt; holding that opens the grocery UI instead of the order.
         if npc and now >= state.shopPromptAt then
             state.shopPromptAt = now + 1.5
-            local prompt = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if prompt and prompt.Enabled then
-                pcall(function()
-                    prompt:InputHoldBegin()
-                    task.delay(0.2, function()
+            for _, inst in ipairs(npc:GetDescendants()) do
+                if inst:IsA("ProximityPrompt") and inst.Enabled then
+                    local text = (tostring(inst.ActionText) .. " " .. tostring(inst.ObjectText)):lower()
+                    local shopPrompt = text:find("shop", 1, true) or text:find("buy", 1, true)
+                        or text:find("beli", 1, true) or text:find("store", 1, true)
+                        or text:find("toko", 1, true)
+                    local handover = text:find("take", 1, true) or text:find("ambil", 1, true)
+                        or text:find("order", 1, true) or text:find("pesanan", 1, true)
+                        or text:find("serah", 1, true) or text:find("pickup", 1, true)
+                        or text:find("jemput", 1, true) or text:find("paket", 1, true)
+                        or text:find("barang", 1, true)
+                    if handover and not shopPrompt then
                         pcall(function()
-                            prompt:InputHoldEnd()
+                            inst:InputHoldBegin()
+                            task.delay(0.2, function()
+                                pcall(function()
+                                    inst:InputHoldEnd()
+                                end)
+                            end)
                         end)
-                    end)
-                end)
+                        break
+                    end
+                end
             end
         end
         if now - state.shopTalkAt > 12 and not state.shopWarned then
@@ -2699,7 +2729,25 @@ function driveTick(dt, rig)
     state.wpIndex = idx
 
     local isFinal = (idx == #wps)
+    -- The last path waypoint can sit a few studs off the actual door/marker.
+    -- Prefer the route's TargetPosition for the final approach.
+    if isFinal and state.routeTargetPos then
+        local rt = state.routeTargetPos
+        if flatDist(target, rt) <= 30 then
+            target = rt
+            d = flatDist(pos, target)
+        end
+    end
     if isFinal and d <= CFG.arriveRadius then
+        -- Warp modes move the unseated character; land exactly on the marker
+        -- instead of stopping at the 5-stud arrive radius.
+        if not rig.seated and rig.root then
+            local p = rig.root.Position
+            local snap = Vector3.new(target.X, p.Y, target.Z)
+            pcall(function()
+                rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
+            end)
+        end
         state.arrived = true
         state.arrivedAt = now
         state.stuckSince = nil
