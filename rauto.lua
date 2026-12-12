@@ -104,6 +104,8 @@ local state = {
     flyActive = false,
     flyUnseatAt = nil,
     teleportNextAt = 0,
+    warpPose = nil,
+    warpCollide = nil,
     arrivePos = nil,
     initialLoaded = false,
     pulling = false,
@@ -1732,14 +1734,72 @@ function getRig()
     return { char = char, hum = hum, seat = seat, root = root, seated = seat ~= nil }
 end
 
+local function beginWarpFreeze(rig)
+    if not rig or not rig.char or not rig.root then
+        return
+    end
+    state.warpPose = {}
+    state.warpCollide = {}
+    local rootCF = rig.root.CFrame
+    for _, p in ipairs(rig.char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            state.warpPose[p] = rootCF:Inverse() * p.CFrame
+            state.warpCollide[p] = p.CanCollide
+            pcall(function()
+                p.CanCollide = false
+            end)
+        end
+    end
+    if rig.hum then
+        pcall(function()
+            rig.hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+            rig.hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+        end)
+    end
+end
+
+local function applyWarpPose(rig, rootCF)
+    if not state.warpPose then
+        return
+    end
+    for p, offset in pairs(state.warpPose) do
+        if p.Parent then
+            pcall(function()
+                p.CFrame = rootCF * offset
+            end)
+        end
+    end
+end
+
+local function endWarpFreeze(rig)
+    if state.warpCollide then
+        for p, can in pairs(state.warpCollide) do
+            if p.Parent then
+                pcall(function()
+                    p.CanCollide = can
+                end)
+            end
+        end
+    end
+    state.warpPose = nil
+    state.warpCollide = nil
+    if rig and rig.hum then
+        pcall(function()
+            rig.hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
+            rig.hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+        end)
+    end
+end
+
 function exitFly()
+    local rig = getRig()
+    endWarpFreeze(rig)
     state.flyUnseatAt = nil
     state.teleportNextAt = 0
     if not state.flyActive then
         return
     end
     state.flyActive = false
-    local rig = getRig()
     if rig and rig.hum then
         pcall(function()
             rig.hum.PlatformStand = false
@@ -1885,6 +1945,7 @@ local function flyDrive(dt, rig, dir, dist)
         state.flyActive = true
         state.flyUnseatAt = nil
         log("action", "Fly: moving character along route (bike stays behind)")
+        beginWarpFreeze(rig)
     end
     pcall(function()
         rig.hum.PlatformStand = true
@@ -1896,7 +1957,9 @@ local function flyDrive(dt, rig, dir, dist)
     end
     local pos = rig.root.Position
     local newPos = pos + dir * step
-    rig.root.CFrame = CFrame.lookAt(newPos, newPos + Vector3.new(dir.X, 0, dir.Z))
+    local newCF = CFrame.lookAt(newPos, newPos + Vector3.new(dir.X, 0, dir.Z))
+    rig.root.CFrame = newCF
+    applyWarpPose(rig, newCF)
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
         rig.root.AssemblyAngularVelocity = Vector3.zero
@@ -1958,6 +2021,7 @@ local function teleportDrive(rig, target, dir)
         state.flyUnseatAt = nil
         state.teleportNextAt = 0
         log("action", "Teleport: warping to route waypoints (bike stays behind)")
+        beginWarpFreeze(rig)
     end
     pcall(function()
         rig.hum.PlatformStand = true
@@ -1981,7 +2045,9 @@ local function teleportDrive(rig, target, dir)
     if look.Magnitude < 0.01 then
         look = moveDir
     end
-    rig.root.CFrame = CFrame.lookAt(newPos, newPos + look)
+    local newCF = CFrame.lookAt(newPos, newPos + look)
+    rig.root.CFrame = newCF
+    applyWarpPose(rig, newCF)
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
         rig.root.AssemblyAngularVelocity = Vector3.zero
@@ -4090,6 +4156,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.9: free Daily box, no shop restart after take, no warp mount.")
+log("info", "Build 0.4.10: ragdoll freeze in warp, free Daily box, no shop restart.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
