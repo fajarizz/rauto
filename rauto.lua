@@ -3448,6 +3448,14 @@ on(RunService.Heartbeat, function(dt)
         updateShop(rig)
     end
 
+    -- Loaded mid-job at AtPickup: driveTick never runs, so the merchant shop
+    -- sequence never starts. Kick it off from the heartbeat.
+    if not state.shopPhase and state.arrived and CFG.autoShop
+        and (state.jobState == "AtPickup" or state.jobState == "PickupProcessing")
+        and isMerchantRoute(state.route) then
+        beginShopSequence(rig)
+    end
+
     local warpWanted = (CFG.driverMode == "Fly" or CFG.driverMode == "Teleport")
         or (state.autoPick == "Fly" or state.autoPick == "Teleport")
         or (state.autoCandidate == "Fly" or state.autoCandidate == "Teleport")
@@ -3673,6 +3681,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.1: on-foot pickups, ready-wait, prompt hold, Golden Only.")
+log("info", "Build 0.4.2: on-foot pickups, startup shop, ready-wait, prompt hold.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
