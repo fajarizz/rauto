@@ -129,6 +129,7 @@ local state = {
     shopPathBusy = false,
     shopPromptAt = 0,
     pickupPromptAt = 0,
+    pickupNotReadyUntil = 0,
     promptHoldUntil = 0,
     lastPromptName = nil,
     shopLastMove = nil,
@@ -2053,6 +2054,17 @@ local function pickDialogueOption(payload)
     return options[1]
 end
 
+local function isNotReadyText(text)
+    local lower = tostring(text or ""):lower()
+    return lower:find("still being prepared", 1, true)
+        or lower:find("still preparing", 1, true)
+        or lower:find("just a moment", 1, true)
+        or lower:find("sedang disiapkan", 1, true)
+        or lower:find("masih disiapkan", 1, true)
+        or lower:find("belum siap", 1, true)
+        or lower:find("not ready", 1, true)
+end
+
 function handleDialogue(payload)
     if type(payload) ~= "table" then
         return
@@ -2068,11 +2080,25 @@ function handleDialogue(payload)
     end
     local key = tostring(payload.Id) .. "|" .. tostring(payload.Text)
     if state.lastDialogueKey == key then
+        if isNotReadyText(payload.Text) then
+            state.pickupNotReadyUntil = os.clock() + 8
+            state.pickupPromptAt = state.pickupNotReadyUntil
+        end
+        closeDialogueUI()
         return
     end
     local pick = pickDialogueOption(payload)
     if not pick then
         return
+    end
+    local notReady = isNotReadyText(payload.Text)
+    if notReady and (state.jobState == "AtPickup" or state.jobState == "ToPickup"
+        or state.jobState == "PickupProcessing") then
+        -- Stop the prompt scanner from reopening the same "not ready" card.
+        -- It will retry after 8s, or immediately when the ready notif arrives.
+        state.pickupNotReadyUntil = os.clock() + 8
+        state.pickupPromptAt = state.pickupNotReadyUntil
+        log("info", "Order not ready yet - waiting before retrying")
     end
     state.lastDialogueKey = key
     log("info", string.format(
@@ -2891,7 +2917,7 @@ function updateShop(rig)
         end
         -- Only trigger a handover prompt. The cashier also exposes a shop/buy
         -- prompt; holding that opens the grocery UI instead of the order.
-        if now >= state.shopPromptAt then
+        if now >= state.shopPromptAt and now >= state.pickupNotReadyUntil then
             state.shopPromptAt = now + 1.5
             if not triggerNearbyHandoverPrompt(rig) and npc then
                 triggerHandoverPrompt(npc)
@@ -3349,7 +3375,16 @@ end
 if R.Notification then
     on(R.Notification.OnClientEvent, function(payload)
         if type(payload) == "table" and payload.Message then
-            log("info", "Notif: " .. tostring(payload.Message))
+            local msg = tostring(payload.Message)
+            log("info", "Notif: " .. msg)
+            local lower = msg:lower()
+            if lower:find("siap", 1, true) or lower:find("ready", 1, true)
+                or lower:find("diambil", 1, true) then
+                -- Order is ready: resume prompt scans immediately.
+                state.pickupNotReadyUntil = 0
+                state.pickupPromptAt = 0
+                state.lastDialogueKey = nil
+            end
         end
     end)
 end
@@ -3454,7 +3489,7 @@ on(RunService.Heartbeat, function(dt)
         or state.jobState == "AtPickup"
         or state.jobState == "AtDropoff") then
         local now = os.clock()
-        if now >= state.pickupPromptAt then
+        if now >= state.pickupPromptAt and now >= state.pickupNotReadyUntil then
             state.pickupPromptAt = now + 2
             if not triggerNearbyHandoverPrompt(rig) then
                 local npc = findShopNpc()
@@ -3638,6 +3673,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4: on-foot pickups, full prompt hold, Golden Only.")
+log("info", "Build 0.4.1: on-foot pickups, ready-wait, prompt hold, Golden Only.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
