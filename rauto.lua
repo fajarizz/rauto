@@ -109,6 +109,7 @@ local state = {
     warpGroundAt = 0,
     warpGroundY = nil,
     warpGroundOffset = 3,
+    cameraAimed = false,
     arrivePos = nil,
     initialLoaded = false,
     pulling = false,
@@ -1676,6 +1677,27 @@ local function restoreCamera()
             cam.CameraSubject = hum
         end
     end)
+    state.cameraAimed = false
+end
+
+local function aimCameraAt(pos)
+    local cam = workspace.CurrentCamera
+    local rig = getRig()
+    if not cam or not rig or not rig.root then
+        return
+    end
+    local eye = rig.root.Position + Vector3.new(0, 2.5, 0)
+    local dir = pos - eye
+    if dir.Magnitude < 0.5 then
+        return
+    end
+    local unit = dir.Unit
+    local camPos = eye - unit * 10 + Vector3.new(0, 3, 0)
+    pcall(function()
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(camPos, pos + Vector3.new(0, 1, 0))
+    end)
+    state.cameraAimed = true
 end
 
 local function closeDialogueUI()
@@ -2374,6 +2396,7 @@ function handleReward(payload)
     state.autoCandidate = nil
     exitFly()
     clearAlign()
+    restoreCamera()
     log("reward", string.format(
         "Job reward: Rp %s (double Rp %s)  rating %s  perfect %s  streak %s",
         commas(payload.Amount or 0),
@@ -2414,6 +2437,7 @@ local function clearJob(reason)
     state.autoPick = nil
     state.autoCandidate = nil
     exitFly()
+    restoreCamera()
 end
 
 function scheduleAccept(order)
@@ -3289,6 +3313,7 @@ function updateShop(rig)
         state.nextMountAt = 0
         state.spawnAttempts = 0
         log("action", "Shop pickup complete - remounting")
+        restoreCamera()
         return
     end
 
@@ -3307,6 +3332,10 @@ function updateShop(rig)
         end
         local npc = state.shopNpc
         local npcPos = state.shopTargetPos or (npc and instancePos(npc))
+        local aimPos = (npc and instancePos(npc)) or (state.order and state.order.TakePosition) or npcPos
+        if aimPos then
+            aimCameraAt(aimPos)
+        end
         if npcPos then
             local d = (rig.root.Position - npcPos).Magnitude
             if d > 3.5 then
@@ -3970,9 +3999,16 @@ on(RunService.Heartbeat, function(dt)
         local now = os.clock()
         if now >= state.pickupPromptAt and now >= state.pickupNotReadyUntil then
             state.pickupPromptAt = now + 2
+            local npc = findShopNpc()
+            local p = npc and instancePos(npc)
+            local aimPos = state.routeTargetPos
+            if p and (p - rig.root.Position).Magnitude <= 40 then
+                aimPos = p
+            end
+            if aimPos then
+                aimCameraAt(aimPos)
+            end
             if not triggerNearbyHandoverPrompt(rig) then
-                local npc = findShopNpc()
-                local p = npc and instancePos(npc)
                 if p and (p - rig.root.Position).Magnitude <= 20 then
                     triggerHandoverPrompt(npc)
                 end
@@ -3999,6 +4035,9 @@ on(RunService.Heartbeat, function(dt)
                 stopMotion(rig)
             end
         else
+            if state.cameraAimed then
+                restoreCamera()
+            end
             driveTick(dt, rig)
         end
     end
@@ -4205,6 +4244,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.11: ground-snap warp, ragdoll freeze, free Daily box.")
+log("info", "Build 0.4.12: aim camera at NPC/prompt, ground-snap warp, frozen ragdoll.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
