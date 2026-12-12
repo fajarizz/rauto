@@ -99,6 +99,7 @@ local state = {
     mountWarned = false,
     lastAcceptOrderId = nil,
     acceptedOrderId = nil,
+    orderGolden = false,
     offerAt = 0,
     lastDialogueKey = nil,
     lastReward = nil,
@@ -171,6 +172,7 @@ local state = {
     exchangeBusy = false,
     exchangeNextAt = 0,
     depositPending = false,
+    depositAttempts = 0,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -247,7 +249,7 @@ end
 local function commas(n)
     n = tonumber(n) or 0
     local s = tostring(math.floor(n))
-    local out = s:reverse():gsub("(%d%d%d)", "%1,"):gsub("^,", "")
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):gsub("^,", ""):gsub(",$", "")
     return out:reverse()
 end
 
@@ -1649,13 +1651,21 @@ local function exchangeTick()
             local spend = want > 0 and math.min(rupiah, want) or rupiah
             local credits = math.floor(spend / rate)
             if credits <= 0 then
-                state.depositPending = false
-                log("info", "Exchange deposit skipped - no Rupiah")
+                state.depositAttempts = (state.depositAttempts or 0) + 1
+                log("info", string.format(
+                    "Exchange deposit waiting - Rupiah=%s (attempt %d/5)",
+                    tostring(rupiah), state.depositAttempts))
+                if state.depositAttempts >= 5 then
+                    state.depositPending = false
+                    log("warn", "Exchange deposit dropped - no Rupiah after 5 tries")
+                end
             elseif CFG.dryRun then
                 log("action", string.format("[dry] Exchange deposit %d credits (Rp%d)",
                     credits, spend))
                 state.depositPending = false
             else
+                log("info", string.format("Exchange deposit: %d credits (Rp%d)",
+                    credits, spend))
                 local qok, qres = pcall(function()
                     return R.CityExchange:InvokeServer("Quote", {
                         Side = "deposit",
@@ -1664,6 +1674,7 @@ local function exchangeTick()
                 end)
                 if not qok or type(qres) ~= "table" or not qres.Ok
                     or type(qres.Quote) ~= "table" then
+                    state.depositAttempts = (state.depositAttempts or 0) + 1
                     log("info", "Exchange deposit wait: " .. summarizeResult(qres))
                 else
                     local tok, tres = pcall(function()
@@ -1674,12 +1685,18 @@ local function exchangeTick()
                     if tok and type(tres) == "table" and tres.Ok then
                         local ns = tres.State or {}
                         state.depositPending = false
+                        state.depositAttempts = 0
                         log("reward", string.format(
                             "Exchange deposit OK  credits=%s  rupiah=%s",
                             tostring(ns.Balance), tostring(ns.RupiahBalance)))
                     else
+                        state.depositAttempts = (state.depositAttempts or 0) + 1
                         log("warn", "Exchange deposit: " .. summarizeResult(tres))
                     end
+                end
+                if state.depositAttempts >= 5 then
+                    state.depositPending = false
+                    log("warn", "Exchange deposit dropped after 5 tries")
                 end
             end
             state.exchangeBusy = false
@@ -2654,12 +2671,19 @@ function handleReward(payload)
     state.completed = state.completed + 1
     state.arrived = false
     state.arrivePos = nil
-    local golden = payload.Golden == true or payload.IsGolden == true
-        or (state.order and state.order.IsGolden == true)
-    if CFG.exchangeAutoDeposit and golden then
+    local golden = payload.Golden == true or payload.Golden == 1
+        or payload.IsGolden == true or payload.IsGolden == 1
+        or state.orderGolden
+        or (state.order and (state.order.IsGolden == true
+            or tostring(state.order.TraitId or ""):lower() == "golden"))
+    if golden and CFG.exchangeAutoDeposit then
         state.depositPending = true
-        log("info", "Golden job reward - exchange deposit queued")
+        state.depositAttempts = 0
+        log("info", "Golden reward - exchange deposit queued")
+    elseif golden then
+        log("info", "Golden reward - exchange auto-deposit is OFF")
     end
+    state.orderGolden = false
     state.order = nil
     state.service = nil
     state.twoLeg = false
@@ -2680,12 +2704,13 @@ function handleReward(payload)
     exitFly()
     clearAlign()
     log("reward", string.format(
-        "Job reward: Rp %s (double Rp %s)  rating %s  perfect %s  streak %s",
+        "Job reward: Rp %s (double Rp %s)  rating %s  perfect %s  streak %s  golden %s",
         commas(payload.Amount or 0),
         commas(payload.DoublePayAmount or 0),
         tostring(payload.Rating or "?"),
         tostring(payload.Perfect == true),
-        tostring(payload.Streak or 0)
+        tostring(payload.Streak or 0),
+        tostring(golden)
     ))
     updateStatus()
 end
@@ -2820,6 +2845,7 @@ function applyState(snapshot)
         local firstTime = not state.order or tostring(state.order.OrderId) ~= tostring(order.OrderId)
         state.order = order
         state.service, state.twoLeg = classifyOrder(order)
+        state.orderGolden = isGoldenOrder(order)
         if firstTime then
             state.wpIndex = 1
             state.arrived = false
@@ -4956,9 +4982,13 @@ _G.RojekAuto = {
             "Exchange deposit queued: %s Rupiah",
             CFG.exchangeDepositRupiah == 0 and "ALL" or tostring(CFG.exchangeDepositRupiah)))
     end,
-    ExchangeAuto = function(v)
+    ExchangeAuto = function(v, deposit)
         CFG.exchangeAuto = v and true or false
-        log("info", "Exchange auto " .. (CFG.exchangeAuto and "ON" or "OFF"))
+        if v and deposit ~= false then
+            CFG.exchangeAutoDeposit = true
+        end
+        log("info", "Exchange auto " .. (CFG.exchangeAuto and "ON" or "OFF")
+            .. " / deposit " .. (CFG.exchangeAutoDeposit and "ON" or "OFF"))
         if not CFG.exchangeAuto then
             state.exchangeBusy = false
         end
@@ -4968,6 +4998,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.33: close the shop gap to TakePosition, then prompt.")
+log("info", "Build 0.4.34: auto-deposit diagnostics + ExchangeAuto enables deposit.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
