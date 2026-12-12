@@ -1920,8 +1920,15 @@ function setRoute(route)
     local order = state.order
     if type(order) == "table" then
         local tid = tostring(route.TargetLocationId or "")
-        if state.jobState == "ToPickup" and typeof(order.PickupPosition) == "Vector3" then
-            exactTarget = order.PickupPosition
+        if state.jobState == "ToPickup" or state.jobState == "AtPickup"
+            or state.jobState == "PickupProcessing" then
+            -- Rosend hands over at TakePosition (the green marker by the
+            -- sender NPC), not at the warehouse entrance PickupPosition.
+            if state.service == "Rosend" and typeof(order.TakePosition) == "Vector3" then
+                exactTarget = order.TakePosition
+            elseif typeof(order.PickupPosition) == "Vector3" then
+                exactTarget = order.PickupPosition
+            end
         elseif state.jobState == "ToDropoff" and typeof(order.DropoffPosition) == "Vector3" then
             if tid == "" or tid == tostring(order.DropoffLocationId or "") then
                 exactTarget = order.DropoffPosition
