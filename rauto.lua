@@ -129,6 +129,7 @@ local state = {
     shopPathBusy = false,
     shopPromptAt = 0,
     pickupPromptAt = 0,
+    promptHoldUntil = 0,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -2703,6 +2704,29 @@ local function beginShopSequence(rig)
         end
     end)
 end
+local function holdPrompt(prompt)
+    if not prompt or not prompt.Parent or not prompt.Enabled then
+        return false
+    end
+    local now = os.clock()
+    if now < (state.promptHoldUntil or 0) then
+        return true
+    end
+    -- TAKE ORDER / handover prompts can have a real HoldDuration. The old
+    -- fixed 0.2s release never filled the ring, so the prompt never fired.
+    local hold = tonumber(prompt.HoldDuration) or 0
+    state.promptHoldUntil = now + math.max(hold + 0.3, 0.4)
+    pcall(function()
+        prompt:InputHoldBegin()
+        task.delay(math.max(hold + 0.15, 0.25), function()
+            pcall(function()
+                prompt:InputHoldEnd()
+            end)
+        end)
+    end)
+    return true
+end
+
 local function triggerHandoverPrompt(npc)
     if not npc or not npc.Parent then
         return false
@@ -2722,15 +2746,7 @@ local function triggerHandoverPrompt(npc)
                 or text:find("antar", 1, true) or text:find("kirim", 1, true)
                 or text:find("dropoff", 1, true)
             if handover and not shopPrompt then
-                pcall(function()
-                    inst:InputHoldBegin()
-                    task.delay(0.2, function()
-                        pcall(function()
-                            inst:InputHoldEnd()
-                        end)
-                    end)
-                end)
-                return true
+                return holdPrompt(inst)
             end
         end
     end
@@ -2775,15 +2791,7 @@ local function triggerNearbyHandoverPrompt(rig)
     if not best then
         return false
     end
-    pcall(function()
-        best:InputHoldBegin()
-        task.delay(0.2, function()
-            pcall(function()
-                best:InputHoldEnd()
-            end)
-        end)
-    end)
-    return true
+    return holdPrompt(best)
 end
 
 function updateShop(rig)
