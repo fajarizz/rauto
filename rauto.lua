@@ -135,6 +135,7 @@ local state = {
     shopTakenFor = nil,
     shopNpcScanAt = 0,
     shopPath = nil,
+    shopPathGoal = nil,
     shopPathIndex = 1,
     shopPathAt = 0,
     shopPathBusy = false,
@@ -2197,6 +2198,7 @@ function setRoute(route)
         state.shopPhase = nil
         state.shopFinishAt = nil
         state.shopPath = nil
+        state.shopPathGoal = nil
         state.shopNpc = nil
         state.shopTargetPos = nil
         state.shopTakenFor = nil
@@ -2601,6 +2603,7 @@ function applyState(snapshot)
         if typeof(take) == "Vector3" then
             local rig = getRig()
             state.shopTargetPos = rig and safeArrivePos(take, rig.root.Position) or take
+            state.shopPathGoal = nil
             if rig and flatDist(rig.root.Position, take) > 6 then
                 state.shopPhase = "Walking"
                 state.shopPath = nil
@@ -3062,20 +3065,58 @@ local function requestShopPath(rig, npcPos)
     state.shopPathAt = os.clock() + 3
     local from = rig.root.Position
     task.spawn(function()
-        local path = PathfindingService:CreatePath({
-            AgentRadius = 2.2,
-            AgentHeight = 5,
-            AgentCanJump = true,
-            AgentJumpHeight = 7,
-            AgentMaxSlope = 45,
-        })
-        local ok = pcall(function()
-            path:ComputeAsync(from, npcPos)
-        end)
-        if ok and path.Status == Enum.PathStatus.Success then
-            state.shopPath = path:GetWaypoints()
+        local function compute(toPos)
+            local path = PathfindingService:CreatePath({
+                AgentRadius = 1.6,
+                AgentHeight = 4.5,
+                AgentCanJump = true,
+                AgentJumpHeight = 8,
+                AgentMaxSlope = 50,
+            })
+            local ok = pcall(function()
+                path:ComputeAsync(from, toPos)
+            end)
+            if ok and path.Status == Enum.PathStatus.Success then
+                return path:GetWaypoints()
+            end
+            return nil
+        end
+
+        local goal = npcPos
+        local wps = compute(npcPos)
+        if not wps then
+            -- Target is often inside/behind a wall. Try reachable points
+            -- around it and walk to the closest one; prompt range is 25.
+            local best, bestD = nil, nil
+            for radius = 5, 20, 5 do
+                for i = 0, 11 do
+                    local ang = i * math.pi / 6
+                    local p = Vector3.new(
+                        npcPos.X + math.cos(ang) * radius,
+                        npcPos.Y,
+                        npcPos.Z + math.sin(ang) * radius
+                    )
+                    local candidate = compute(p)
+                    if candidate then
+                        local d = (p - npcPos).Magnitude
+                        if not bestD or d < bestD then
+                            best, bestD = candidate, d
+                            goal = p
+                        end
+                    end
+                end
+                if best then
+                    break
+                end
+            end
+            wps = best
+        end
+        state.shopPathGoal = goal
+        if wps then
+            state.shopPath = wps
         else
-            state.shopPath = { { Position = npcPos, Action = Enum.PathWaypointAction.Walk } }
+            state.shopPath = {}
+            log("warn", "No walkable path to pickup point - trying prompt from here")
         end
         state.shopPathIndex = 2
         state.shopLastMove = nil
@@ -3100,6 +3141,7 @@ local function beginShopSequence(rig)
             flatDist(rig.root.Position, state.shopTargetPos)))
     end
     state.shopPath = nil
+    state.shopPathGoal = nil
     state.shopWarned = false
     state.shopRetryAt = 0
     state.shopFinishAt = nil
@@ -3348,6 +3390,7 @@ function updateShop(rig)
         state.shopPhase = nil
         state.shopFinishAt = nil
         state.shopPath = nil
+        state.shopPathGoal = nil
         state.shopNpc = nil
         state.shopTargetPos = nil
         state.shopTakenFor = nil
@@ -3371,7 +3414,7 @@ function updateShop(rig)
             state.shopTalkAt = now
         end
         local npc = state.shopNpc
-        local npcPos = state.shopTargetPos or (npc and instancePos(npc))
+        local npcPos = state.shopPathGoal or state.shopTargetPos or (npc and instancePos(npc))
         local facePos = (npc and instancePos(npc))
             or (state.order and state.order.TakePosition) or npcPos
         if facePos then
@@ -3433,7 +3476,18 @@ function updateShop(rig)
     if not npcPos then
         return
     end
-    local d = (rig.root.Position - npcPos).Magnitude
+    local goalPos = state.shopPathGoal or npcPos
+    local d = (rig.root.Position - goalPos).Magnitude
+
+    -- Try the handover prompt even while walking; the target may be behind a
+    -- wall and the prompt can still be activated within 25 studs.
+    if now >= state.shopPromptAt and now >= state.pickupNotReadyUntil then
+        state.shopPromptAt = now + 1.5
+        if not triggerNearbyHandoverPrompt(rig) and npc then
+            triggerHandoverPrompt(npc)
+        end
+    end
+
     if d <= 10 then
         state.shopPhase = "Talking"
         state.shopTalkAt = now
@@ -4332,6 +4386,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.18: cleaner airdrop dump, marker/MapController fields.")
+log("info", "Build 0.4.19: wall-aware shop path, prompt while walking.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
