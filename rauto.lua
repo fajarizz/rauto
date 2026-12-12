@@ -1830,6 +1830,72 @@ local function exchangeTick()
     end)
 end
 
+-- One-shot diagnostic: prints the exact sell/hold decision for every
+-- position using the same math as exchangeTick.
+local function exchangeStatus()
+    if not R.CityExchange then
+        log("warn", "Exchange status: remote missing")
+        return
+    end
+    local ok, snap = pcall(function()
+        return R.CityExchange:InvokeServer("Snapshot")
+    end)
+    if not ok or type(snap) ~= "table" or not snap.Ok then
+        log("warn", "Exchange status: snapshot failed: " .. summarizeResult(snap))
+        return
+    end
+    local st = snap.State or {}
+    local stocks = st.Stocks or {}
+    local spread = tonumber(st.Spread) or 0.015
+    local profit = tonumber(CFG.exchangeProfit) or 0.04
+    local stop = tonumber(CFG.exchangeStop) or 0.05
+    log("info", string.format(
+        "Exchange status: trading=%s deposit=%s pending=%s next=%.1fs spread=%.2f%%",
+        CFG.exchangeAuto and "ON" or "OFF",
+        CFG.exchangeAutoDeposit and "ON" or "OFF",
+        state.depositPending and "yes" or "no",
+        math.max(0, (state.exchangeNextAt or 0) - os.clock()),
+        spread * 100))
+    log("info", string.format(
+        "Exchange state: credits=%s rupiah=%s P/L=%s",
+        tostring(st.Balance), tostring(st.RupiahBalance), tostring(st.DailyPL)))
+    for _, stock in pairs(stocks) do
+        if type(stock) == "table" then
+            local name = tostring(stock.Symbol or stock.Name or "?")
+            local price = tonumber(stock.Price) or 0
+            local qty = tonumber(stock.Quantity) or 0
+            local avg = tonumber(stock.AverageCost) or 0
+            if qty > 0 and avg > 0 and price > 0 then
+                local netSell = price * (1 - spread)
+                local pct = (netSell / avg - 1) * 100
+                local target = avg * (1 + profit) / (1 - spread)
+                local cut = avg * (1 - stop) / (1 - spread)
+                local verdict
+                if netSell >= avg * (1 + profit) then
+                    verdict = string.format("SELL take-profit (net %+.2f%%)", pct)
+                elseif netSell <= avg * (1 - stop) then
+                    verdict = string.format("SELL stop (net %+.2f%%)", pct)
+                else
+                    verdict = string.format(
+                        "HOLD (net %+.2f%%, sell at >= %.1f or <= %.1f)",
+                        pct, target, cut)
+                end
+                log("info", string.format(
+                    "  %s price=%.1f qty=%d avg=%.2f -> %s",
+                    name, price, math.floor(qty), avg, verdict))
+            elseif price > 0 then
+                log("info", string.format("  %s price=%.1f no position", name, price))
+            end
+        end
+    end
+    if not CFG.exchangeAuto then
+        log("info", "Exchange trading is OFF - no sells are sent (auto-deposit can still run)")
+    end
+    if not CFG.enabled then
+        log("info", "Master is OFF - exchange ticks do not run")
+    end
+end
+
 function setOnline(onState)
     if CFG.dryRun then
         log("action", "[dry] PlayerAction:SetOnline " .. tostring(onState))
@@ -4994,10 +5060,11 @@ _G.RojekAuto = {
         end
         return CFG.exchangeAuto
     end,
+    ExchangeStatus = exchangeStatus,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.34: auto-deposit diagnostics + ExchangeAuto enables deposit.")
+log("info", "Build 0.4.35: ExchangeStatus sell/hold diagnostics.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
