@@ -53,7 +53,9 @@ local CFG = {
     airdropDebug = false,
     freeBox = true,
     exchangeAuto = false,
-    exchangeSpend = 2000,
+    exchangeAutoDeposit = false,
+    exchangeDepositRupiah = 0,
+    exchangeSpend = 0,
     exchangeProfit = 0.04,
     exchangeStop = 0.05,
     exchangeDip = 8,
@@ -166,6 +168,7 @@ local state = {
     boxNextCheckAt = 0,
     exchangeBusy = false,
     exchangeNextAt = 0,
+    depositPending = false,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -1575,7 +1578,8 @@ end
 -- Simple rate-limited exchange trader: dip-buy, take-profit, stop-loss.
 -- This is mechanical, not a guaranteed edge; default OFF.
 local function exchangeTick()
-    if not CFG.exchangeAuto or state.exchangeBusy or state.dead then
+    if not (CFG.exchangeAuto or CFG.exchangeAutoDeposit)
+        or state.exchangeBusy or state.dead then
         return
     end
     local now = os.clock()
@@ -1605,6 +1609,56 @@ local function exchangeTick()
         local stocks = st.Stocks or {}
         local spread = tonumber(st.Spread) or 0.015
         local action
+
+        -- Golden reward deposit, before any stock trade.
+        if state.depositPending then
+            local rupiah = tonumber(st.RupiahBalance) or 0
+            local rate = tonumber(st.RupiahPerCredit) or 10
+            local want = tonumber(CFG.exchangeDepositRupiah) or 50000
+            local spend = want > 0 and math.min(rupiah, want) or rupiah
+            local credits = math.floor(spend / rate)
+            if credits <= 0 then
+                state.depositPending = false
+                log("info", "Exchange deposit skipped - no Rupiah")
+            elseif CFG.dryRun then
+                log("action", string.format("[dry] Exchange deposit %d credits (Rp%d)",
+                    credits, spend))
+                state.depositPending = false
+            else
+                local qok, qres = pcall(function()
+                    return R.CityExchange:InvokeServer("Quote", {
+                        Side = "deposit",
+                        Quantity = credits,
+                    })
+                end)
+                if not qok or type(qres) ~= "table" or not qres.Ok
+                    or type(qres.Quote) ~= "table" then
+                    log("info", "Exchange deposit wait: " .. summarizeResult(qres))
+                else
+                    local tok, tres = pcall(function()
+                        return R.CityExchange:InvokeServer("Trade", {
+                            QuoteId = qres.Quote.Id,
+                        })
+                    end)
+                    if tok and type(tres) == "table" and tres.Ok then
+                        local ns = tres.State or {}
+                        state.depositPending = false
+                        log("reward", string.format(
+                            "Exchange deposit OK  credits=%s  rupiah=%s",
+                            tostring(ns.Balance), tostring(ns.RupiahBalance)))
+                    else
+                        log("warn", "Exchange deposit: " .. summarizeResult(tres))
+                    end
+                end
+            end
+            state.exchangeBusy = false
+            return
+        end
+
+        if not CFG.exchangeAuto then
+            state.exchangeBusy = false
+            return
+        end
 
         -- Exit first: take profit after the sell spread, or stop out.
         for _, stock in pairs(stocks) do
@@ -1644,8 +1698,10 @@ local function exchangeTick()
             end
             if best then
                 local price = tonumber(best.Price) or 0
-                local qty = math.floor((CFG.exchangeSpend or 2000) / price)
-                qty = math.min(qty, math.floor((tonumber(st.Balance) or 0) / price))
+                local balance = tonumber(st.Balance) or 0
+                local spend = tonumber(CFG.exchangeSpend) or 0
+                local budget = spend > 0 and math.min(spend, balance) or balance
+                local qty = math.floor(budget / price)
                 if qty > 0 then
                     action = {
                         side = "buy",
@@ -2537,6 +2593,12 @@ function handleReward(payload)
     state.completed = state.completed + 1
     state.arrived = false
     state.arrivePos = nil
+    local golden = payload.Golden == true or payload.IsGolden == true
+        or (state.order and state.order.IsGolden == true)
+    if CFG.exchangeAutoDeposit and golden then
+        state.depositPending = true
+        log("info", "Golden job reward - exchange deposit queued")
+    end
     state.order = nil
     state.service = nil
     state.twoLeg = false
@@ -4163,7 +4225,7 @@ on(RunService.Heartbeat, function(dt)
         return
     end
 
-    if CFG.exchangeAuto then
+    if CFG.exchangeAuto or CFG.exchangeAutoDeposit then
         exchangeTick()
     end
 
@@ -4821,6 +4883,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.28: longer handover hold, opt-in exchange trader.")
+log("info", "Build 0.4.30: all-in exchange buy (spend=0), auto-deposit golden.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
