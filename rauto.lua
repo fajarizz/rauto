@@ -133,6 +133,8 @@ local state = {
     shopNpc = nil,
     shopTargetPos = nil,
     shopTakenFor = nil,
+    shopTakenAt = 0,
+    lastChoiceAt = 0,
     shopNpcScanAt = 0,
     shopPath = nil,
     shopPathGoal = nil,
@@ -2329,6 +2331,13 @@ function handleDialogue(payload)
             if again then
                 chooseDialogue(payload.Id, again.Id)
             end
+        elseif state.shopPhase and os.clock() - (state.lastChoiceAt or 0) > 2 then
+            -- Same handover card reopened (choice may not have registered).
+            state.lastChoiceAt = os.clock()
+            local again = pickDialogueOption(payload)
+            if again then
+                chooseDialogue(payload.Id, again.Id)
+            end
         end
         closeDialogueUI()
         return
@@ -2374,6 +2383,8 @@ function handleDialogue(payload)
             -- prepared" reply must leave us waiting at the counter.
             state.shopTakenFor = tostring(state.order and state.order.OrderId or "")
                 .. "|" .. tostring(state.routeTargetId or "")
+            state.shopTakenAt = os.clock()
+            state.lastChoiceAt = os.clock()
             state.shopPhase = "Finishing"
             state.shopFinishAt = os.clock() + 1.8
         end
@@ -3148,6 +3159,8 @@ local function beginShopSequence(rig)
     state.shopTalkAt = 0
     state.lastPromptName = nil
     state.promptHoldUntil = 0
+    state.lastChoiceAt = 0
+    state.shopTakenAt = 0
     releaseKeys()
     -- A stray grocery/shop panel can block the handover; close it first.
     local gui = findRojekGui()
@@ -4050,6 +4063,21 @@ on(RunService.Heartbeat, function(dt)
         return
     end
 
+    -- If a take choice was sent but the job still hasn't advanced after 8s,
+    -- clear the guard and let the shop/prompt cycle try again.
+    if state.shopTakenFor and state.shopTakenAt > 0
+        and os.clock() - state.shopTakenAt > 8
+        and (state.jobState == "AtPickup" or state.jobState == "PickupProcessing")
+        and not state.shopPhase then
+        log("warn", "Take not confirmed - retrying handover")
+        state.shopTakenFor = nil
+        state.shopTakenAt = 0
+        state.lastDialogueKey = nil
+        state.lastChoiceAt = 0
+        state.pickupNotReadyUntil = 0
+        state.pickupPromptAt = 0
+    end
+
     local shopActive = state.shopPhase ~= nil
     if shopActive then
         updateShop(rig)
@@ -4386,6 +4414,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.19: wall-aware shop path, prompt while walking.")
+log("info", "Build 0.4.20: dialogue/take retries, wall-aware path, prompt hold.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
