@@ -1761,6 +1761,45 @@ local function flyDrive(dt, rig, dir, dist)
     end)
 end
 
+-- Pick a safe standing spot at the marker: exact spot when it is clear,
+-- otherwise step back along the approach until the character hull fits.
+local function safeArrivePos(target, fromPos)
+    local approach = flatDir(fromPos, target)
+    local function blocked(p)
+        local params = OverlapParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local char = LocalPlayer.Character
+        if char then
+            params.FilterDescendantsInstances = { char }
+        end
+        local ok, parts = pcall(function()
+            return workspace:GetPartBoundsInRadius(p + Vector3.new(0, 4, 0), 2.4, params)
+        end)
+        if not ok or type(parts) ~= "table" then
+            return false
+        end
+        for i = 1, #parts do
+            local part = parts[i]
+            if part:IsA("BasePart") and part.CanCollide then
+                return true
+            end
+        end
+        return false
+    end
+
+    local base = Vector3.new(target.X, fromPos.Y, target.Z)
+    for i = 0, 4 do
+        local p = base
+        if i > 0 and approach.Magnitude > 0.01 then
+            p = base - approach * (i * 2)
+        end
+        if not blocked(p) then
+            return p
+        end
+    end
+    return base
+end
+
 -- Teleport: snaps the character to the server waypoints instead of steering
 -- the bike through geometry. Hops are capped so the server can follow, and
 -- every hop stays on the road polyline, so it never clips a building.
@@ -1840,16 +1879,19 @@ function setRoute(route)
     state.routeSig = sig
     state.routeTargetId = route.TargetLocationId
     state.routeTargetName = route.TargetName or route.TargetLocationId or "target"
-    -- Prefer the order's exact pickup/dropoff point over the route's last
-    -- waypoint; the marker can sit a few studs off the road waypoint.
+    -- Use the order's exact position, not the last path waypoint. The route
+    -- waypoint can end at the counter entrance while the actual pickup marker
+    -- (and dialogue range) is the CurrentOrder PickupPosition.
     local exactTarget = route.TargetPosition
-    local tid = tostring(route.TargetLocationId or "")
     local order = state.order
-    if type(order) == "table" and tid ~= "" then
-        if tid == tostring(order.PickupLocationId or "") then
-            exactTarget = order.PickupPosition or exactTarget
-        elseif tid == tostring(order.DropoffLocationId or "") then
-            exactTarget = order.DropoffPosition or exactTarget
+    if type(order) == "table" then
+        local tid = tostring(route.TargetLocationId or "")
+        if state.jobState == "ToPickup" and typeof(order.PickupPosition) == "Vector3" then
+            exactTarget = order.PickupPosition
+        elseif state.jobState == "ToDropoff" and typeof(order.DropoffPosition) == "Vector3" then
+            if tid == "" or tid == tostring(order.DropoffLocationId or "") then
+                exactTarget = order.DropoffPosition
+            end
         end
     end
     state.routeTargetPos = typeof(exactTarget) == "Vector3" and exactTarget or nil
@@ -2595,7 +2637,9 @@ local function triggerHandoverPrompt(npc)
                 or text:find("serah", 1, true) or text:find("pickup", 1, true)
                 or text:find("jemput", 1, true) or text:find("paket", 1, true)
                 or text:find("barang", 1, true) or text:find("greet", 1, true)
-                or text:find("sapa", 1, true)
+                or text:find("sapa", 1, true) or text:find("deliver", 1, true)
+                or text:find("antar", 1, true) or text:find("kirim", 1, true)
+                or text:find("dropoff", 1, true)
             if handover and not shopPrompt then
                 pcall(function()
                     inst:InputHoldBegin()
@@ -2610,6 +2654,55 @@ local function triggerHandoverPrompt(npc)
         end
     end
     return false
+end
+
+local function triggerNearbyHandoverPrompt(rig)
+    if not rig or not rig.root then
+        return false
+    end
+    local runtime = workspace:FindFirstChild("RojekRuntime")
+    if not runtime then
+        return false
+    end
+    local pos = rig.root.Position
+    local best, bestD = nil, nil
+    for _, inst in ipairs(runtime:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") and inst.Enabled then
+            local text = (tostring(inst.ActionText) .. " " .. tostring(inst.ObjectText)):lower()
+            local shopPrompt = text:find("shop", 1, true) or text:find("buy", 1, true)
+                or text:find("beli", 1, true) or text:find("store", 1, true)
+                or text:find("toko", 1, true)
+            local handover = text:find("take", 1, true) or text:find("ambil", 1, true)
+                or text:find("order", 1, true) or text:find("pesanan", 1, true)
+                or text:find("serah", 1, true) or text:find("pickup", 1, true)
+                or text:find("jemput", 1, true) or text:find("paket", 1, true)
+                or text:find("barang", 1, true) or text:find("greet", 1, true)
+                or text:find("sapa", 1, true) or text:find("deliver", 1, true)
+                or text:find("antar", 1, true) or text:find("kirim", 1, true)
+                or text:find("dropoff", 1, true)
+            if handover and not shopPrompt then
+                local p = instancePos(inst.Parent)
+                if p then
+                    local d = (p - pos).Magnitude
+                    if d <= 20 and (not bestD or d < bestD) then
+                        best, bestD = inst, d
+                    end
+                end
+            end
+        end
+    end
+    if not best then
+        return false
+    end
+    pcall(function()
+        best:InputHoldBegin()
+        task.delay(0.2, function()
+            pcall(function()
+                best:InputHoldEnd()
+            end)
+        end)
+    end)
+    return true
 end
 
 function updateShop(rig)
@@ -2793,11 +2886,8 @@ function driveTick(dt, rig)
     -- The last path waypoint can sit a few studs off the actual door/marker.
     -- Prefer the route's TargetPosition for the final approach.
     if isFinal and state.routeTargetPos then
-        local rt = state.routeTargetPos
-        if flatDist(target, rt) <= 60 then
-            target = rt
-            d = flatDist(pos, target)
-        end
+        target = state.routeTargetPos
+        d = flatDist(pos, target)
     end
     local arriveDist = CFG.arriveRadius
     if isFinal and not rig.seated then
@@ -2815,11 +2905,7 @@ function driveTick(dt, rig)
             if approach.Magnitude < 0.01 and idx > 1 then
                 approach = flatDir(wps[idx - 1], target)
             end
-            local stand = target
-            if approach.Magnitude > 0.01 then
-                stand = target - approach * 4
-            end
-            local snap = Vector3.new(stand.X, p.Y, stand.Z)
+            local snap = safeArrivePos(target, p)
             state.arrivePos = snap
             local look = approach.Magnitude > 0.01 and approach or rig.root.CFrame.LookVector
             pcall(function()
@@ -3194,14 +3280,16 @@ on(RunService.Heartbeat, function(dt)
 
     -- Pickups without a shop counter (Rosend sender house, Rojek passenger)
     -- just need the nearby handover/greet prompt. Do not pathfind away.
-    if state.arrived and state.jobState == "ToPickup" then
+    if state.arrived and (state.jobState == "ToPickup" or state.jobState == "ToDropoff") then
         local now = os.clock()
         if now >= state.pickupPromptAt then
             state.pickupPromptAt = now + 2
-            local npc = findShopNpc()
-            local p = npc and instancePos(npc)
-            if p and (p - rig.root.Position).Magnitude <= 20 then
-                triggerHandoverPrompt(npc)
+            if not triggerNearbyHandoverPrompt(rig) then
+                local npc = findShopNpc()
+                local p = npc and instancePos(npc)
+                if p and (p - rig.root.Position).Magnitude <= 20 then
+                    triggerHandoverPrompt(npc)
+                end
             end
         end
     end
