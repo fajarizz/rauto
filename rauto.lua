@@ -50,7 +50,7 @@ local CFG = {
     autoDrive = true,
     autoShop = true,
     debug = true,
-    driverMode = "Auto",      -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
+    driverMode = "Fly",       -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
     speed = 55,
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
@@ -101,6 +101,7 @@ local state = {
     flyActive = false,
     flyUnseatAt = nil,
     teleportNextAt = 0,
+    arrivePos = nil,
     initialLoaded = false,
     pulling = false,
     full = nil,
@@ -1873,11 +1874,11 @@ function setRoute(route)
             and flatDist(pos, wps[#wps]) <= CFG.arriveRadius
         if stillThere then
             state.wpIndex = #wps
-            -- Same target re-sent with a slightly different final point:
-            -- keep the unseated warp character on the exact marker.
-            if not rig.seated and rig.root and state.routeTargetPos then
+            -- Keep the unseated warp character on the safe stand-off spot,
+            -- never on the door/wall itself.
+            if not rig.seated and rig.root and state.arrivePos then
                 local p = rig.root.Position
-                local snap = Vector3.new(state.routeTargetPos.X, p.Y, state.routeTargetPos.Z)
+                local snap = Vector3.new(state.arrivePos.X, p.Y, state.arrivePos.Z)
                 pcall(function()
                     rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
                 end)
@@ -1885,6 +1886,7 @@ function setRoute(route)
         else
             state.wpIndex = nearestWaypointIndex(pos, wps)
             state.arrived = false
+            state.arrivePos = nil
         end
         state.stuckSince = nil
         state.reverseUntil = 0
@@ -2010,6 +2012,7 @@ function handleReward(payload)
     state.lastReward = payload
     state.completed = state.completed + 1
     state.arrived = false
+    state.arrivePos = nil
     state.order = nil
     state.service = nil
     state.twoLeg = false
@@ -2054,6 +2057,7 @@ local function clearJob(reason)
     state.routeTargetPos = nil
     state.routeDistance = nil
     state.arrived = false
+    state.arrivePos = nil
     state.wpIndex = 1
     state.stuckSince = nil
     state.reverseUntil = 0
@@ -2145,6 +2149,7 @@ function applyState(snapshot)
         if firstTime then
             state.wpIndex = 1
             state.arrived = false
+            state.arrivePos = nil
             state.spawnAttempts = 0
             state.lastDialogueKey = nil
             state.stuckSince = nil
@@ -2799,13 +2804,24 @@ function driveTick(dt, rig)
         arriveDist = math.max(arriveDist, 12)
     end
     if isFinal and d <= arriveDist then
-        -- Warp modes move the unseated character; land exactly on the marker
-        -- instead of stopping at the 5-stud arrive radius.
+        -- Do not stand inside the door/wall. Park a few studs in front of
+        -- the exact marker, on the side we approached from.
+        state.arrivePos = nil
         if not rig.seated and rig.root then
             local p = rig.root.Position
-            local snap = Vector3.new(target.X, p.Y, target.Z)
+            local approach = flatDir(p, target)
+            if approach.Magnitude < 0.01 and idx > 1 then
+                approach = flatDir(wps[idx - 1], target)
+            end
+            local stand = target
+            if approach.Magnitude > 0.01 then
+                stand = target - approach * 4
+            end
+            local snap = Vector3.new(stand.X, p.Y, stand.Z)
+            state.arrivePos = snap
+            local look = approach.Magnitude > 0.01 and approach or rig.root.CFrame.LookVector
             pcall(function()
-                rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
+                rig.root.CFrame = CFrame.lookAt(snap, snap + look)
             end)
         end
         state.arrived = true
@@ -3190,13 +3206,13 @@ on(RunService.Heartbeat, function(dt)
 
     if CFG.autoDrive and CFG.driverMode ~= "None" then
         if state.arrived then
-            -- Keep an unseated character centered on the exact marker while
-            -- waiting (route re-sends can move the last waypoint a few studs).
-            if not rig.seated and state.routeTargetPos then
+            -- Keep an unseated character on the safe stand-off spot while
+            -- waiting; do not pin it into the door/wall.
+            if not rig.seated and state.arrivePos then
                 local pos = rig.root.Position
-                local d = flatDist(pos, state.routeTargetPos)
-                if d > 1.5 and d <= 20 then
-                    local snap = Vector3.new(state.routeTargetPos.X, pos.Y, state.routeTargetPos.Z)
+                local d = flatDist(pos, state.arrivePos)
+                if d > 2 and d <= 20 then
+                    local snap = Vector3.new(state.arrivePos.X, pos.Y, state.arrivePos.Z)
                     pcall(function()
                         rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
                     end)
