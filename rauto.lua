@@ -2338,8 +2338,8 @@ function applyState(snapshot)
         and (state.jobState == "PickupProcessing" or state.jobState == "AtPickup") then
         local take = state.order.TakePosition
         if typeof(take) == "Vector3" then
-            state.shopTargetPos = take
             local rig = getRig()
+            state.shopTargetPos = rig and safeArrivePos(take, rig.root.Position) or take
             if rig and flatDist(rig.root.Position, take) > 6 then
                 state.shopPhase = "Walking"
                 state.shopPath = nil
@@ -2725,7 +2725,9 @@ local function beginShopSequence(rig)
     state.shopNpc = nil
     state.shopTargetPos = nil
     if state.order and typeof(state.order.TakePosition) == "Vector3" then
-        state.shopTargetPos = state.order.TakePosition
+        -- TakePosition is often the cashier's side of the counter. Stand in
+        -- front of it so the camera does not clip inside the counter.
+        state.shopTargetPos = safeArrivePos(state.order.TakePosition, rig.root.Position)
     end
     state.shopPath = nil
     state.shopWarned = false
@@ -3681,6 +3683,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.2: on-foot pickups, startup shop, ready-wait, prompt hold.")
+log("info", "Build 0.4.3: safe TakePosition stand, startup shop, ready-wait, prompt hold.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
