@@ -60,6 +60,9 @@ local CFG = {
     exchangeStop = 0.05,
     exchangeDip = 8,
     exchangeSmart = true,
+    exchangeLimitArmed = false,
+    exchangeLimitSymbol = "",
+    exchangeLimitPrice = 0,
     goldenOnly = false,
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
@@ -795,17 +798,25 @@ local logHeader = make("Frame", {
     BackgroundTransparency = 1,
 })
 logHeader.Parent = logCard
-local logTitle = make("TextLabel", {
-    Position = UDim2.fromOffset(10, 0),
-    Size = UDim2.new(1, -216, 1, 0),
-    BackgroundTransparency = 1,
-    Text = "Log",
-    Font = Enum.Font.BuilderSansBold,
-    TextSize = 11,
-    TextColor3 = C.text,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-logTitle.Parent = logHeader
+local function tabButton(text, x, width)
+    local b = make("TextButton", {
+        Position = UDim2.fromOffset(x, 4),
+        Size = UDim2.fromOffset(width, 18),
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = text,
+        Font = Enum.Font.BuilderSansBold,
+        TextSize = 10,
+        TextColor3 = C.muted,
+    })
+    b.Parent = logHeader
+    corner(b, 6)
+    return b
+end
+
+state.logTab = tabButton("Log", 10, 46)
+state.stockTab = tabButton("Stock", 60, 54)
 
 local logEntries = {}
 local logBuffer = {}
@@ -838,6 +849,8 @@ local tradeBtn = headerButton("trade", -184)
 local onlineBtn = headerButton("online", -138)
 local copyBtn = headerButton("copy", -92)
 local clearBtn = headerButton("clear", -46)
+state.refreshBtn = headerButton("refresh", -46)
+state.refreshBtn.Visible = false
 
 local logScroll = make("ScrollingFrame", {
     Position = UDim2.fromOffset(8, 26),
@@ -856,6 +869,765 @@ local logLayout = make("UIListLayout", {
     SortOrder = Enum.SortOrder.LayoutOrder,
 })
 logLayout.Parent = logScroll
+
+-- ---------- stock tab ----------
+state.buildStockView = function(parent)
+    local view = make("Frame", {
+        Position = UDim2.fromOffset(8, 26),
+        Size = UDim2.new(1, -16, 1, -32),
+        BackgroundTransparency = 1,
+        Visible = false,
+    })
+    view.Parent = parent
+    state.stockView = view
+    state.stockRows = state.stockRows or {}
+
+    local summary = make("TextLabel", {
+        Position = UDim2.fromOffset(6, 0),
+        Size = UDim2.new(1, -12, 0, 16),
+        BackgroundTransparency = 1,
+        Text = "Waiting for exchange data...",
+        Font = Enum.Font.BuilderSans,
+        TextSize = 9,
+        TextColor3 = C.muted,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    summary.Parent = view
+
+    local listHeader = make("TextLabel", {
+        Position = UDim2.fromOffset(10, 18),
+        Size = UDim2.new(1, -20, 0, 12),
+        BackgroundTransparency = 1,
+        Text = string.format("%-9s %6s %7s %6s %6s %7s",
+            "SYMBOL", "PRICE", "CHG%", "HELD", "AVG", "NET%"),
+        Font = Enum.Font.Code,
+        TextSize = 10,
+        TextColor3 = C.muted,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    listHeader.Parent = view
+
+    local scroll = make("ScrollingFrame", {
+        Position = UDim2.fromOffset(4, 32),
+        Size = UDim2.new(1, -8, 0, 92),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.line,
+    })
+    scroll.Parent = view
+    local listLayout = make("UIListLayout", {
+        Padding = UDim.new(0, 2),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    })
+    listLayout.Parent = scroll
+
+    local detail = make("TextLabel", {
+        Position = UDim2.fromOffset(6, 128),
+        Size = UDim2.new(1, -12, 0, 14),
+        BackgroundTransparency = 1,
+        Text = "Select a stock",
+        Font = Enum.Font.BuilderSansMedium,
+        TextSize = 10,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    detail.Parent = view
+
+
+    local qty = make("TextBox", {
+        Position = UDim2.fromOffset(6, 148),
+        Size = UDim2.fromOffset(62, 24),
+        BackgroundColor3 = C.card2,
+        BorderSizePixel = 0,
+        Text = "",
+        PlaceholderText = "qty",
+        PlaceholderColor3 = C.muted,
+        Font = Enum.Font.BuilderSans,
+        TextSize = 10,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ClearTextOnFocus = false,
+    })
+    qty.Parent = view
+    corner(qty, 6)
+    local qtyPad = make("UIPadding", {
+        PaddingLeft = UDim.new(0, 6),
+        PaddingRight = UDim.new(0, 6),
+        PaddingTop = UDim.new(0, 2),
+        PaddingBottom = UDim.new(0, 2),
+    })
+    qtyPad.Parent = qty
+
+    local function actionButton(text, x, width, bg, fg, cb)
+        local b = make("TextButton", {
+            Position = UDim2.fromOffset(x, 148),
+            Size = UDim2.fromOffset(width, 24),
+            BackgroundColor3 = bg,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Text = text,
+            Font = Enum.Font.BuilderSansBold,
+            TextSize = 9,
+            TextColor3 = fg,
+        })
+        b.Parent = view
+        corner(b, 6)
+        b.Activated:Connect(cb)
+        return b
+    end
+
+    local status = make("TextLabel", {
+        Position = UDim2.fromOffset(6, 176),
+        Size = UDim2.new(1, -12, 0, 14),
+        BackgroundTransparency = 1,
+        Text = "Ready",
+        Font = Enum.Font.BuilderSans,
+        TextSize = 9,
+        TextColor3 = C.muted,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    status.Parent = view
+
+    local limitLabel = make("TextLabel", {
+        Position = UDim2.fromOffset(270, 148),
+        Size = UDim2.new(1, -276, 0, 24),
+        BackgroundTransparency = 1,
+        Text = "limit OFF",
+        Font = Enum.Font.BuilderSans,
+        TextSize = 9,
+        TextColor3 = C.muted,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    limitLabel.Parent = view
+
+    state.stockSummary = summary
+    state.stockDetail = detail
+    state.stockQty = qty
+    state.stockStatus = status
+    state.stockLimitLabel = limitLabel
+
+    local function getState()
+        return (state.exchangeSnapshot and state.exchangeSnapshot.State) or {}
+    end
+
+    local function stockFor(symbol)
+        local stocks = getState().Stocks or {}
+        for _, stock in pairs(stocks) do
+            if type(stock) == "table"
+                and tostring(stock.Symbol or "") == tostring(symbol or "") then
+                return stock
+            end
+        end
+        return nil
+    end
+
+    local function maxQty(stock)
+        if type(stock) ~= "table" then
+            return 0
+        end
+        local held = math.floor(tonumber(stock.Quantity) or 0)
+        if held > 0 then
+            return held
+        end
+        local st = getState()
+        local balance = tonumber(st.Balance) or 0
+        local spread = tonumber(st.Spread) or 0.015
+        local price = tonumber(stock.Price) or 0
+        if price <= 0 then
+            return 0
+        end
+        return math.floor(balance / (price * (1 + spread)))
+    end
+
+    local function selectStock(symbol, keepQty)
+        state.stockSelectedSymbol = symbol
+        local stock = stockFor(symbol)
+        if not keepQty and stock then
+            qty.Text = tostring(maxQty(stock))
+        end
+        for sym, row in pairs(state.stockRows) do
+            row.BackgroundColor3 = sym == symbol and C.accentDim or C.card2
+        end
+        if not stock then
+            detail.Text = "Select a stock"
+            return
+        end
+        local st = getState()
+        local spread = tonumber(st.Spread) or 0.015
+        local price = tonumber(stock.Price) or 0
+        local held = math.floor(tonumber(stock.Quantity) or 0)
+        local avg = tonumber(stock.AverageCost) or 0
+        local netSell = price * (1 - spread)
+        if held > 0 and avg > 0 then
+            detail.Text = string.format(
+                "%s  price %.1f  net sell %.1f  held %d @ %.1f  net %+.2f%%",
+                symbol, price, netSell, held, avg, (netSell / avg - 1) * 100)
+        else
+            detail.Text = string.format("%s  price %.1f  net sell %.1f  flat",
+                symbol, price, netSell)
+        end
+        if CFG.exchangeLimitArmed
+            and tostring(CFG.exchangeLimitSymbol) == tostring(symbol) then
+            detail.Text = detail.Text .. string.format("   [limit <= %.1f]",
+                tonumber(CFG.exchangeLimitPrice) or 0)
+        end
+    end
+    state.selectStock = selectStock
+
+    state.refreshStockLimitLabel = function()
+        if CFG.exchangeLimitArmed then
+            limitLabel.Text = string.format("limit %s <= %.1f",
+                tostring(CFG.exchangeLimitSymbol or "?"),
+                tonumber(CFG.exchangeLimitPrice) or 0)
+            limitLabel.TextColor3 = C.gold
+        else
+            limitLabel.Text = "limit OFF"
+            limitLabel.TextColor3 = C.muted
+        end
+    end
+    state.refreshStockLimitLabel()
+
+    state.stockTrade = function(side, symbol, quantity)
+        if state.stockTradeBusy then
+            status.Text = "Trade in progress"
+            return
+        end
+        local stock = stockFor(symbol)
+        if not stock then
+            status.Text = "No stock selected"
+            return
+        end
+        local st = getState()
+        local spread = tonumber(st.Spread) or 0.015
+        local balance = tonumber(st.Balance) or 0
+        local price = tonumber(stock.Price) or 0
+        local held = math.floor(tonumber(stock.Quantity) or 0)
+        quantity = math.floor(tonumber(quantity) or 0)
+        if side == "buy" then
+            local maxBuy = price > 0
+                and math.floor(balance / (price * (1 + spread))) or 0
+            if quantity <= 0 then
+                quantity = maxBuy
+            end
+            quantity = math.min(quantity, maxBuy)
+            if quantity <= 0 then
+                status.Text = "Not enough credits"
+                return
+            end
+        else
+            if quantity <= 0 then
+                quantity = held
+            end
+            quantity = math.min(quantity, held)
+            if quantity <= 0 then
+                status.Text = "No shares to sell"
+                return
+            end
+        end
+        if CFG.dryRun then
+            status.Text = string.format("[dry] %s %s x%d", side, symbol, quantity)
+            log("action", status.Text)
+            return
+        end
+        if not R.CityExchange then
+            status.Text = "Exchange remote missing"
+            return
+        end
+        state.stockTradeBusy = true
+        status.Text = string.format("%s %s x%d ...", side, symbol, quantity)
+        task.spawn(function()
+            local qok, qres = pcall(function()
+                return R.CityExchange:InvokeServer("Quote", {
+                    Side = side,
+                    Symbol = symbol,
+                    Quantity = quantity,
+                })
+            end)
+            if not qok or type(qres) ~= "table" or not qres.Ok
+                or type(qres.Quote) ~= "table" then
+                state.stockTradeBusy = false
+                status.Text = "Quote: " .. summarizeResult(qres)
+                log("warn", "Manual exchange quote: " .. summarizeResult(qres))
+                return
+            end
+            local tok, tres = pcall(function()
+                return R.CityExchange:InvokeServer("Trade", {
+                    QuoteId = qres.Quote.Id,
+                })
+            end)
+            state.stockTradeBusy = false
+            if tok and type(tres) == "table" and tres.Ok then
+                local ns = tres.State or {}
+                status.Text = string.format("%s OK  balance=%s", side,
+                    tostring(ns.Balance))
+                log("reward", string.format("Manual exchange %s %s x%d OK",
+                    side, symbol, quantity))
+                state.stockDirty = true
+                if state.refreshStockView then
+                    state.refreshStockView(true)
+                end
+            else
+                status.Text = "Trade: " .. summarizeResult(tres)
+                log("warn", "Manual exchange trade: " .. summarizeResult(tres))
+            end
+        end)
+    end
+
+    state.renderStockView = function(snap)
+        state.exchangeSnapshot = snap
+        local st = snap.State or {}
+        local stocks = st.Stocks or {}
+        local spread = tonumber(st.Spread) or 0.015
+        summary.Text = string.format("Credits %s   Rupiah %s   P/L %s   Spread %.1f%%",
+            commas(st.Balance or 0), commas(st.RupiahBalance or 0),
+            commas(st.DailyPL or 0), spread * 100)
+        local list = {}
+        for _, stock in pairs(stocks) do
+            if type(stock) == "table" then
+                table.insert(list, stock)
+            end
+        end
+        table.sort(list, function(a, b)
+            return tostring(a.Symbol or "") < tostring(b.Symbol or "")
+        end)
+        local seen = {}
+        for i, stock in ipairs(list) do
+            local sym = tostring(stock.Symbol or stock.Name or "?")
+            seen[sym] = true
+            local row = state.stockRows[sym]
+            if not row then
+                row = make("TextButton", {
+                    Size = UDim2.new(1, 0, 0, 20),
+                    BackgroundColor3 = C.card2,
+                    BorderSizePixel = 0,
+                    AutoButtonColor = false,
+                    Text = "",
+                    Font = Enum.Font.Code,
+                    TextSize = 10,
+                    TextColor3 = C.text,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                })
+                row.Parent = scroll
+                corner(row, 5)
+                local rowPad = make("UIPadding", {
+                    PaddingLeft = UDim.new(0, 6),
+                    PaddingRight = UDim.new(0, 6),
+                })
+                rowPad.Parent = row
+                local rowSym = sym
+                row.Activated:Connect(function()
+                    selectStock(rowSym)
+                end)
+                state.stockRows[sym] = row
+            end
+            local price = tonumber(stock.Price) or 0
+            local change = tonumber(stock.Change) or 0
+            local held = math.floor(tonumber(stock.Quantity) or 0)
+            local avg = tonumber(stock.AverageCost) or 0
+            local netPct = 0
+            if held > 0 and avg > 0 then
+                netPct = (price * (1 - spread) / avg - 1) * 100
+            end
+            row.LayoutOrder = i
+            row.Visible = true
+            row.Text = string.format(
+                "%-9s %6.1f %6.1f%% %6d %6.1f %6.1f%%",
+                sym, price, change, held, avg, netPct)
+            row.TextColor3 = change < 0 and C.danger
+                or (change > 0 and C.accent or C.text)
+            row.BackgroundColor3 = sym == state.stockSelectedSymbol
+                and C.accentDim or C.card2
+        end
+        for sym, row in pairs(state.stockRows) do
+            if not seen[sym] then
+                row.Visible = false
+            end
+        end
+        if not state.stockSelectedSymbol or not seen[state.stockSelectedSymbol] then
+            local pick
+            for _, stock in ipairs(list) do
+                if (tonumber(stock.Quantity) or 0) > 0 then
+                    pick = tostring(stock.Symbol)
+                    break
+                end
+            end
+            if not pick and list[1] then
+                pick = tostring(list[1].Symbol)
+            end
+            if pick then
+                selectStock(pick)
+            end
+        else
+            selectStock(state.stockSelectedSymbol, true)
+        end
+        if state.refreshStockLimitLabel then
+            state.refreshStockLimitLabel()
+        end
+    end
+
+    actionButton("MAX", 72, 38, C.card2, C.muted, function()
+        local stock = stockFor(state.stockSelectedSymbol)
+        if stock then
+            qty.Text = tostring(maxQty(stock))
+        end
+    end)
+    actionButton("BUY", 114, 44, C.accentDim, C.text, function()
+        state.stockTrade("buy", state.stockSelectedSymbol, qty.Text)
+    end)
+    actionButton("SELL", 162, 44, C.card2, C.danger, function()
+        state.stockTrade("sell", state.stockSelectedSymbol, qty.Text)
+    end)
+    actionButton("LIMIT", 210, 54, C.card2, C.gold, function()
+        if state.openLimitPopup then
+            state.openLimitPopup(state.stockSelectedSymbol)
+        end
+    end)
+end
+state.buildStockView(logCard)
+
+state.refreshStockView = function(force)
+    if state.stockRefreshBusy then
+        return
+    end
+    local now = os.clock()
+    if not force and state.leftTab ~= "stock" then
+        return
+    end
+    if not force and not state.stockDirty and now < (state.stockNextRefreshAt or 0) then
+        return
+    end
+    state.stockDirty = false
+    state.stockNextRefreshAt = now + 5
+    state.stockRefreshBusy = true
+    task.spawn(function()
+        if not R.CityExchange then
+            state.stockRefreshBusy = false
+            if state.stockStatus then
+                state.stockStatus.Text = "Exchange remote missing"
+            end
+            return
+        end
+        local ok, snap = pcall(function()
+            return R.CityExchange:InvokeServer("Snapshot")
+        end)
+        state.stockRefreshBusy = false
+        if not ok or type(snap) ~= "table" or not snap.Ok then
+            if state.stockStatus then
+                local reason = type(snap) == "table" and snap.Reason or snap
+                state.stockWaiting = reason == "Wait"
+                state.stockStatus.Text = state.stockWaiting
+                    and "Waiting for the next update..."
+                    or ("Snapshot: " .. summarizeResult(snap))
+            end
+            return
+        end
+        if state.stockWaiting and state.stockStatus and not state.stockTradeBusy then
+            state.stockStatus.Text = "Ready"
+        end
+        state.stockWaiting = false
+        if state.renderStockView then
+            state.renderStockView(snap)
+        end
+    end)
+end
+
+state.openLimitPopup = function(symbol)
+    local popup = state.limitPopup
+    if not popup then
+        local frame = make("Frame", {
+            Name = "LimitBuyPopup",
+            Size = UDim2.fromOffset(300, 210),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundColor3 = C.card,
+            BorderSizePixel = 0,
+            ZIndex = 50,
+        })
+        frame.Parent = win
+        corner(frame, 12)
+        stroke(frame, C.line, 1)
+
+        local title = make("TextLabel", {
+            Position = UDim2.fromOffset(14, 10),
+            Size = UDim2.new(1, -60, 0, 20),
+            BackgroundTransparency = 1,
+            Text = "Limit buy",
+            Font = Enum.Font.BuilderSansBold,
+            TextSize = 13,
+            TextColor3 = C.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 51,
+        })
+        title.Parent = frame
+
+        local close = make("TextButton", {
+            Position = UDim2.new(1, -32, 0, 8),
+            Size = UDim2.fromOffset(24, 24),
+            BackgroundColor3 = C.card2,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Text = "x",
+            Font = Enum.Font.BuilderSansBold,
+            TextSize = 11,
+            TextColor3 = C.muted,
+            ZIndex = 51,
+        })
+        close.Parent = frame
+        corner(close, 7)
+        close.Activated:Connect(function()
+            frame.Visible = false
+        end)
+
+        local function label(text, y)
+            local lbl = make("TextLabel", {
+                Position = UDim2.fromOffset(14, y),
+                Size = UDim2.fromOffset(86, 26),
+                BackgroundTransparency = 1,
+                Text = text,
+                Font = Enum.Font.BuilderSans,
+                TextSize = 10,
+                TextColor3 = C.muted,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                ZIndex = 51,
+            })
+            lbl.Parent = frame
+            return lbl
+        end
+
+        local function textBox(y, placeholder, value)
+            local box = make("TextBox", {
+                Position = UDim2.fromOffset(104, y),
+                Size = UDim2.new(1, -118, 0, 26),
+                BackgroundColor3 = C.card2,
+                BorderSizePixel = 0,
+                Text = value or "",
+                PlaceholderText = placeholder or "",
+                PlaceholderColor3 = C.muted,
+                Font = Enum.Font.BuilderSans,
+                TextSize = 10,
+                TextColor3 = C.text,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                ClearTextOnFocus = false,
+                ZIndex = 51,
+            })
+            box.Parent = frame
+            corner(box, 8)
+            local pad = make("UIPadding", {
+                PaddingLeft = UDim.new(0, 8),
+                PaddingRight = UDim.new(0, 8),
+                PaddingTop = UDim.new(0, 3),
+                PaddingBottom = UDim.new(0, 3),
+            })
+            pad.Parent = box
+            return box
+        end
+
+        label("Symbol", 42)
+        label("Buy at or below", 78)
+        local symBox = textBox(42, "e.g. ZYR/RKC", CFG.exchangeLimitSymbol)
+        local priceBox = textBox(78, "price",
+            (tonumber(CFG.exchangeLimitPrice) or 0) > 0
+                and tostring(CFG.exchangeLimitPrice) or "")
+
+        local hint = make("TextLabel", {
+            Position = UDim2.fromOffset(14, 108),
+            Size = UDim2.new(1, -28, 0, 24),
+            BackgroundTransparency = 1,
+            Text = "Buys at or below the target whenever flat. Overrides automatic entries. Master must be ON.",
+            Font = Enum.Font.BuilderSans,
+            TextSize = 9,
+            TextColor3 = C.muted,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Top,
+            TextWrapped = true,
+            ZIndex = 51,
+        })
+        hint.Parent = frame
+
+        local status = make("TextLabel", {
+            Position = UDim2.fromOffset(14, 136),
+            Size = UDim2.new(1, -28, 0, 16),
+            BackgroundTransparency = 1,
+            Text = "",
+            Font = Enum.Font.BuilderSansMedium,
+            TextSize = 10,
+            TextColor3 = C.muted,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 51,
+        })
+        status.Parent = frame
+
+        local arm = make("TextButton", {
+            Position = UDim2.fromOffset(14, 164),
+            Size = UDim2.fromOffset(140, 28),
+            BackgroundColor3 = C.accentDim,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Text = "Arm limit buy",
+            Font = Enum.Font.BuilderSansBold,
+            TextSize = 10,
+            TextColor3 = C.text,
+            ZIndex = 51,
+        })
+        arm.Parent = frame
+        corner(arm, 8)
+
+        local cancel = make("TextButton", {
+            Position = UDim2.fromOffset(166, 164),
+            Size = UDim2.fromOffset(120, 28),
+            BackgroundColor3 = C.card2,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Text = "Cancel limit",
+            Font = Enum.Font.BuilderSansBold,
+            TextSize = 10,
+            TextColor3 = C.muted,
+            ZIndex = 51,
+        })
+        cancel.Parent = frame
+        corner(cancel, 8)
+
+        local function refresh()
+            if state.refreshStockLimitLabel then
+                state.refreshStockLimitLabel()
+            end
+            if CFG.exchangeLimitArmed then
+                status.Text = string.format("ARMED: %s at or below %.1f",
+                    tostring(CFG.exchangeLimitSymbol or "?"),
+                    tonumber(CFG.exchangeLimitPrice) or 0)
+                if not CFG.enabled then
+                    status.Text = status.Text .. "  (Master OFF)"
+                end
+                status.TextColor3 = C.gold
+            else
+                status.Text = "OFF - no limit buy"
+                status.TextColor3 = C.muted
+            end
+        end
+
+        arm.Activated:Connect(function()
+            local sym = tostring(symBox.Text or ""):upper():gsub("%s+", "")
+            local raw = tostring(priceBox.Text or ""):gsub(",", "")
+            local price = tonumber(raw)
+            if sym == "" or not sym:find("/", 1, true) then
+                status.Text = "Enter a symbol like ZYR/RKC"
+                status.TextColor3 = C.warn
+                return
+            end
+            if not price or price <= 0 then
+                status.Text = "Enter a valid target price"
+                status.TextColor3 = C.warn
+                return
+            end
+            local stocks = (state.exchangeSnapshot and state.exchangeSnapshot.State
+                and state.exchangeSnapshot.State.Stocks) or nil
+            if stocks and next(stocks) then
+                local found = false
+                for _, stock in pairs(stocks) do
+                    if type(stock) == "table"
+                        and tostring(stock.Symbol or ""):upper() == sym then
+                        found = true
+                        break
+                    end
+                end
+                if not found then
+                    status.Text = "Symbol not found in the market"
+                    status.TextColor3 = C.warn
+                    return
+                end
+            end
+            CFG.exchangeLimitSymbol = sym
+            CFG.exchangeLimitPrice = price
+            CFG.exchangeLimitArmed = true
+            log("info", string.format("Limit buy armed: %s <= %.1f", sym, price))
+            refresh()
+        end)
+
+        cancel.Activated:Connect(function()
+            CFG.exchangeLimitArmed = false
+            log("info", "Limit buy cancelled")
+            refresh()
+        end)
+
+        state.limitPopup = {
+            frame = frame,
+            symBox = symBox,
+            priceBox = priceBox,
+            status = status,
+            refresh = refresh,
+        }
+        state.refreshLimitPopup = refresh
+        refresh()
+    end
+
+    popup.frame.Visible = true
+    if symbol and symbol ~= "" then
+        popup.symBox.Text = symbol
+        local same = CFG.exchangeLimitArmed
+            and tostring(CFG.exchangeLimitSymbol) == tostring(symbol)
+        if not same then
+            local stocks = (state.exchangeSnapshot and state.exchangeSnapshot.State
+                and state.exchangeSnapshot.State.Stocks) or {}
+            for _, stock in pairs(stocks) do
+                if type(stock) == "table"
+                    and tostring(stock.Symbol or "") == tostring(symbol) then
+                    local price = tonumber(stock.Price) or 0
+                    if price > 0 then
+                        popup.priceBox.Text = string.format("%.1f", price)
+                    end
+                    break
+                end
+            end
+        end
+    end
+    popup.refresh()
+end
+
+state.setLeftTab = function(tab)
+    local stock = tab == "stock"
+    state.leftTab = stock and "stock" or "log"
+    logScroll.Visible = not stock
+    state.stockView.Visible = stock
+    tradeBtn.Visible = not stock
+    onlineBtn.Visible = not stock
+    copyBtn.Visible = not stock
+    clearBtn.Visible = not stock
+    state.refreshBtn.Visible = stock
+    local function style(btn, on)
+        btn.BackgroundColor3 = on and C.accentDim or C.card2
+        btn.TextColor3 = on and C.text or C.muted
+    end
+    style(state.logTab, not stock)
+    style(state.stockTab, stock)
+    if stock then
+        if state.refreshStockView then
+            state.refreshStockView(true)
+        end
+    elseif state.limitPopup then
+        state.limitPopup.frame.Visible = false
+    end
+end
+
+state.logTab.Activated:Connect(function()
+    state.setLeftTab("log")
+end)
+state.stockTab.Activated:Connect(function()
+    state.setLeftTab("stock")
+end)
+state.refreshBtn.Activated:Connect(function()
+    if state.refreshStockView then
+        state.refreshStockView(true)
+    end
+end)
+state.setLeftTab("log")
 
 -- ---------- controls card ----------
 local controls = make("Frame", {
@@ -1630,7 +2402,7 @@ local function smaOfLast(closes, n)
 end
 
 local function exchangeTick()
-    if not (CFG.exchangeAuto or CFG.exchangeAutoDeposit)
+    if not (CFG.exchangeAuto or CFG.exchangeAutoDeposit or CFG.exchangeLimitArmed)
         or state.exchangeBusy or state.dead then
         return
     end
@@ -1660,6 +2432,10 @@ local function exchangeTick()
         local st = snap.State or {}
         local stocks = st.Stocks or {}
         local spread = tonumber(st.Spread) or 0.015
+        state.exchangeSnapshot = snap
+        if state.leftTab == "stock" and state.renderStockView then
+            state.renderStockView(snap)
+        end
         local action
 
         -- Golden reward deposit, before any stock trade.
@@ -1722,34 +2498,64 @@ local function exchangeTick()
             return
         end
 
-        if not CFG.exchangeAuto then
-            state.exchangeBusy = false
-            return
-        end
-
         -- Exit first: take profit after the sell spread, or stop out.
-        for _, stock in pairs(stocks) do
-            if type(stock) == "table" then
-                local qty = tonumber(stock.Quantity) or 0
-                local avg = tonumber(stock.AverageCost) or 0
-                local price = tonumber(stock.Price) or 0
-                if qty > 0 and avg > 0 and price > 0 then
-                    local netSell = price * (1 - spread)
-                    if netSell >= avg * (1 + CFG.exchangeProfit)
-                        or netSell <= avg * (1 - CFG.exchangeStop) then
-                        action = {
-                            side = "sell",
-                            symbol = stock.Symbol,
-                            quantity = math.floor(qty),
-                        }
-                        break
+        -- Sells require Exchange Auto; a limit buy alone does not sell.
+        if CFG.exchangeAuto then
+            for _, stock in pairs(stocks) do
+                if type(stock) == "table" then
+                    local qty = tonumber(stock.Quantity) or 0
+                    local avg = tonumber(stock.AverageCost) or 0
+                    local price = tonumber(stock.Price) or 0
+                    if qty > 0 and avg > 0 and price > 0 then
+                        local netSell = price * (1 - spread)
+                        if netSell >= avg * (1 + CFG.exchangeProfit)
+                            or netSell <= avg * (1 - CFG.exchangeStop) then
+                            action = {
+                                side = "sell",
+                                symbol = stock.Symbol,
+                                quantity = math.floor(qty),
+                            }
+                            break
+                        end
                     end
                 end
             end
         end
 
-        -- Otherwise buy: long timeframe trend up + short timeframe dip.
-        if not action then
+        -- Limit buy takes priority over the automatic entry. It stays armed
+        -- as a standing order: buy at or below the target whenever flat.
+        if not action and CFG.exchangeLimitArmed then
+            local wantSym = tostring(CFG.exchangeLimitSymbol or ""):upper()
+            local target = tonumber(CFG.exchangeLimitPrice) or 0
+            local balance = tonumber(st.Balance) or 0
+            if wantSym ~= "" and target > 0 then
+                for _, stock in pairs(stocks) do
+                    if type(stock) == "table"
+                        and tostring(stock.Symbol or ""):upper() == wantSym then
+                        local price = tonumber(stock.Price) or 0
+                        local held = tonumber(stock.Quantity) or 0
+                        if held <= 0 and price > 0 and price <= target then
+                            local spend = tonumber(CFG.exchangeSpend) or 0
+                            local budget = spend > 0 and math.min(spend, balance) or balance
+                            local qty = math.floor(budget / (price * (1 + spread)))
+                            if qty > 0 then
+                                action = {
+                                    side = "buy",
+                                    symbol = stock.Symbol,
+                                    quantity = qty,
+                                    limit = true,
+                                }
+                                log("info", string.format(
+                                    "Limit buy trigger: %s price=%.1f <= %.1f",
+                                    tostring(stock.Symbol), price, target))
+                            end
+                        end
+                        break
+                    end
+                end
+            end
+        elseif not action and CFG.exchangeAuto then
+            -- Otherwise buy: long timeframe trend up + short timeframe dip.
             local best, bestScore
             local balance = tonumber(st.Balance) or 0
             for _, stock in pairs(stocks) do
@@ -1793,7 +2599,7 @@ local function exchangeTick()
                 local balance = tonumber(st.Balance) or 0
                 local spend = tonumber(CFG.exchangeSpend) or 0
                 local budget = spend > 0 and math.min(spend, balance) or balance
-                local qty = math.floor(budget / price)
+                local qty = math.floor(budget / (price * (1 + spread)))
                 if qty > 0 then
                     action = {
                         side = "buy",
@@ -1842,6 +2648,14 @@ local function exchangeTick()
             local ns = tres.State or {}
             log("reward", string.format("Exchange trade OK  balance=%s  P/L=%s",
                 tostring(ns.Balance), tostring(ns.DailyPL)))
+            if action.limit then
+                log("reward", string.format("Limit buy filled: %s (standing order stays armed)",
+                    tostring(action.symbol)))
+            end
+            state.stockDirty = true
+            if state.refreshLimitPopup then
+                state.refreshLimitPopup()
+            end
         else
             log("warn", "Exchange trade: " .. summarizeResult(tres))
         end
@@ -1878,6 +2692,13 @@ function exchangeStatus()
     log("info", string.format(
         "Exchange state: credits=%s rupiah=%s P/L=%s",
         tostring(st.Balance), tostring(st.RupiahBalance), tostring(st.DailyPL)))
+    if CFG.exchangeLimitArmed then
+        log("info", string.format("Exchange limit: ARMED %s <= %s",
+            tostring(CFG.exchangeLimitSymbol or "?"),
+            tostring(CFG.exchangeLimitPrice or 0)))
+    else
+        log("info", "Exchange limit: OFF")
+    end
     for _, stock in pairs(stocks) do
         if type(stock) == "table" then
             local name = tostring(stock.Symbol or stock.Name or "?")
@@ -1908,7 +2729,7 @@ function exchangeStatus()
         end
     end
     if not CFG.exchangeAuto then
-        log("info", "Exchange trading is OFF - no sells are sent (auto-deposit can still run)")
+        log("info", "Exchange trading is OFF - no auto sells (limit buy can still run)")
     end
     if not CFG.enabled then
         log("info", "Master is OFF - exchange ticks do not run")
@@ -4407,11 +5228,17 @@ on(RunService.Heartbeat, function(dt)
         releaseKeys()
     end
 
+    -- The stock tab works even while Master is off; manual buy/sell are
+    -- user-driven and the limit-buy tick is gated below by Master.
+    if state.leftTab == "stock" and state.refreshStockView then
+        state.refreshStockView(false)
+    end
+
     if not CFG.enabled then
         return
     end
 
-    if CFG.exchangeAuto or CFG.exchangeAutoDeposit then
+    if CFG.exchangeAuto or CFG.exchangeAutoDeposit or CFG.exchangeLimitArmed then
         exchangeTick()
     end
 
@@ -5089,10 +5916,37 @@ _G.RojekAuto = {
         return CFG.exchangeAuto
     end,
     ExchangeStatus = exchangeStatus,
+    LimitBuy = function(symbol, price)
+        local sym = tostring(symbol or ""):upper():gsub("%s+", "")
+        local p = tonumber(price) or 0
+        if sym == "" or not sym:find("/", 1, true) then
+            log("warn", "LimitBuy needs a symbol like ZYR/RKC")
+            return false
+        end
+        if p <= 0 then
+            log("warn", "LimitBuy needs a positive price")
+            return false
+        end
+        CFG.exchangeLimitSymbol = sym
+        CFG.exchangeLimitPrice = p
+        CFG.exchangeLimitArmed = true
+        if state.refreshLimitPopup then
+            state.refreshLimitPopup()
+        end
+        log("info", string.format("Limit buy armed: %s <= %.1f", sym, p))
+        return true
+    end,
+    LimitCancel = function()
+        CFG.exchangeLimitArmed = false
+        if state.refreshLimitPopup then
+            state.refreshLimitPopup()
+        end
+        log("info", "Limit buy cancelled")
+    end,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.37: GUI Exchange Auto and Auto Deposit toggles.")
+log("info", "Build 0.4.38: Stock tab with manual buy/sell and limit buy.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
