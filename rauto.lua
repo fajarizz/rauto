@@ -1408,6 +1408,71 @@ state.refreshStockView = function(force)
     task.spawn(thread)
 end
 
+-- Direct, user-initiated refresh. This mirrors the proven "trade" button
+-- path instead of the background watchdog thread.
+state.syncStockView = function()
+    if not R.CityExchange then
+        if state.stockStatus then
+            state.stockStatus.Text = "Exchange remote missing"
+        end
+        return
+    end
+    if not state.initialLoaded then
+        if state.stockStatus then
+            state.stockStatus.Text = "Waiting for initial state..."
+        end
+        return
+    end
+    if state.stockRefreshThread then
+        pcall(task.cancel, state.stockRefreshThread)
+        state.stockRefreshThread = nil
+    end
+    state.stockRefreshBusy = true
+    state.stockRefreshStartedAt = os.clock()
+    if state.stockStatus then
+        state.stockStatus.Text = "Refreshing..."
+    end
+    local ok, snap = pcall(function()
+        return R.CityExchange:InvokeServer("Snapshot", nil)
+    end)
+    state.stockRefreshBusy = false
+    if ok and type(snap) == "table" and snap.Ok then
+        state.stockWaiting = false
+        state.stockWaitLogged = false
+        state.stockTimeoutLogged = false
+        state.stockNextRefreshAt = os.clock()
+            + ((state.nextExchangeWait and state.nextExchangeWait(snap)) or 4)
+        if state.stockStatus and not state.stockTradeBusy then
+            state.stockStatus.Text = "Ready"
+        end
+        if state.renderStockView then
+            state.renderStockView(snap)
+        end
+        return
+    end
+    local reason = type(snap) == "table" and snap.Reason or snap
+    if type(snap) == "table" and type(snap.State) == "table"
+        and type(snap.State.Stocks) == "table"
+        and state.renderStockView then
+        state.renderStockView(snap)
+    end
+    if reason == "Wait" then
+        state.stockWaiting = true
+        local wait = state.nextExchangeWait and state.nextExchangeWait(snap)
+        state.stockNextRefreshAt = os.clock() + (wait or 2)
+        if state.stockStatus then
+            state.stockStatus.Text = wait
+                and string.format("Live - next update in %.1fs", wait)
+                or "Live - waiting for next update"
+        end
+    else
+        state.stockWaiting = false
+        if state.stockStatus then
+            state.stockStatus.Text = "Snapshot: " .. summarizeResult(snap)
+        end
+    end
+end
+
 state.openLimitPopup = function(symbol)
     local popup = state.limitPopup
     if not popup then
@@ -1677,7 +1742,9 @@ state.setLeftTab = function(tab)
     style(state.logTab, not stock)
     style(state.stockTab, stock)
     if stock then
-        if state.refreshStockView then
+        if state.syncStockView then
+            state.syncStockView()
+        elseif state.refreshStockView then
             state.refreshStockView(true)
         end
     elseif state.limitPopup then
@@ -1692,7 +1759,9 @@ state.stockTab.Activated:Connect(function()
     state.setLeftTab("stock")
 end)
 state.refreshBtn.Activated:Connect(function()
-    if state.refreshStockView then
+    if state.syncStockView then
+        state.syncStockView()
+    elseif state.refreshStockView then
         state.refreshStockView(true)
     end
 end)
@@ -6059,6 +6128,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.41: cancel hung stock Snapshot and retry; trade renders stock.")
+log("info", "Build 0.4.42: stock tab uses direct Snapshot on open/refresh.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
