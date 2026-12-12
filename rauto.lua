@@ -106,6 +106,9 @@ local state = {
     teleportNextAt = 0,
     warpPose = nil,
     warpCollide = nil,
+    warpGroundAt = 0,
+    warpGroundY = nil,
+    warpGroundOffset = 3,
     arrivePos = nil,
     initialLoaded = false,
     pulling = false,
@@ -1734,12 +1737,42 @@ function getRig()
     return { char = char, hum = hum, seat = seat, root = root, seated = seat ~= nil }
 end
 
+local function groundYAt(x, z, hintY)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    local char = LocalPlayer.Character
+    if char then
+        table.insert(ignore, char)
+    end
+    local seat = state.mySeat
+    local bike = seat and seat:FindFirstAncestorOfClass("Model")
+    if bike then
+        table.insert(ignore, bike)
+    end
+    params.FilterDescendantsInstances = ignore
+    local function ray(y, dist)
+        local hit = workspace:Raycast(Vector3.new(x, y, z), Vector3.new(0, -dist, 0), params)
+        return hit and hit.Position.Y or nil
+    end
+    local gy = ray((hintY or 0) + 12, 60)
+    if not gy then
+        gy = ray(1000, 2200)
+    end
+    return gy
+end
+
 local function beginWarpFreeze(rig)
     if not rig or not rig.char or not rig.root then
         return
     end
     state.warpPose = {}
     state.warpCollide = {}
+    state.warpGroundAt = 0
+    state.warpGroundY = nil
+    local rootPos = rig.root.Position
+    local g = groundYAt(rootPos.X, rootPos.Z, rootPos.Y - 3)
+    state.warpGroundOffset = g and math.clamp(rootPos.Y - g, 1, 6) or 3
     local rootCF = rig.root.CFrame
     for _, p in ipairs(rig.char:GetDescendants()) do
         if p:IsA("BasePart") then
@@ -1758,9 +1791,19 @@ local function beginWarpFreeze(rig)
     end
 end
 
-local function applyWarpPose(rig, rootCF)
+local function applyWarpPose(rig, rootCF, hintY)
     if not state.warpPose then
         return
+    end
+    local now = os.clock()
+    if not state.warpGroundY or now >= state.warpGroundAt then
+        state.warpGroundY = groundYAt(rootCF.X, rootCF.Z, hintY)
+        state.warpGroundAt = now + 0.15
+    end
+    local gy = state.warpGroundY
+    if gy then
+        local y = gy + (state.warpGroundOffset or 3)
+        rootCF = CFrame.new(rootCF.X, y, rootCF.Z) * (rootCF - rootCF.Position)
     end
     for p, offset in pairs(state.warpPose) do
         if p.Parent then
@@ -1783,6 +1826,8 @@ local function endWarpFreeze(rig)
     end
     state.warpPose = nil
     state.warpCollide = nil
+    state.warpGroundY = nil
+    state.warpGroundAt = 0
     if rig and rig.hum then
         pcall(function()
             rig.hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
@@ -1959,7 +2004,7 @@ local function flyDrive(dt, rig, dir, dist)
     local newPos = pos + dir * step
     local newCF = CFrame.lookAt(newPos, newPos + Vector3.new(dir.X, 0, dir.Z))
     rig.root.CFrame = newCF
-    applyWarpPose(rig, newCF)
+    applyWarpPose(rig, newCF, newCF.Y)
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
         rig.root.AssemblyAngularVelocity = Vector3.zero
@@ -2047,7 +2092,7 @@ local function teleportDrive(rig, target, dir)
     end
     local newCF = CFrame.lookAt(newPos, newPos + look)
     rig.root.CFrame = newCF
-    applyWarpPose(rig, newCF)
+    applyWarpPose(rig, newCF, target.Y)
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
         rig.root.AssemblyAngularVelocity = Vector3.zero
@@ -3217,6 +3262,10 @@ local function updateAirdrop(rig)
     end
     local step = math.min(d, 60)
     local newPos = pos + dir * step
+    local gy = groundYAt(newPos.X, newPos.Z, state.airdropPos.Y)
+    if gy then
+        newPos = Vector3.new(newPos.X, gy + 3, newPos.Z)
+    end
     rig.root.CFrame = CFrame.lookAt(newPos, newPos + dir)
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
@@ -4156,6 +4205,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.10: ragdoll freeze in warp, free Daily box, no shop restart.")
+log("info", "Build 0.4.11: ground-snap warp, ragdoll freeze, free Daily box.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
