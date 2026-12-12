@@ -1837,7 +1837,19 @@ function setRoute(route)
     state.routeSig = sig
     state.routeTargetId = route.TargetLocationId
     state.routeTargetName = route.TargetName or route.TargetLocationId or "target"
-    state.routeTargetPos = typeof(route.TargetPosition) == "Vector3" and route.TargetPosition or nil
+    -- Prefer the order's exact pickup/dropoff point over the route's last
+    -- waypoint; the marker can sit a few studs off the road waypoint.
+    local exactTarget = route.TargetPosition
+    local tid = tostring(route.TargetLocationId or "")
+    local order = state.order
+    if type(order) == "table" and tid ~= "" then
+        if tid == tostring(order.PickupLocationId or "") then
+            exactTarget = order.PickupPosition or exactTarget
+        elseif tid == tostring(order.DropoffLocationId or "") then
+            exactTarget = order.DropoffPosition or exactTarget
+        end
+    end
+    state.routeTargetPos = typeof(exactTarget) == "Vector3" and exactTarget or nil
     state.routeDistance = tonumber(route.TotalDistanceStuds)
 
     -- Merchant pickup finished -> next leg arrived -> remount and drive.
@@ -1858,9 +1870,18 @@ function setRoute(route)
         -- The server re-sends the route while the order is being prepared.
         -- Do not reset arrival and drive off again if we are already there.
         local stillThere = sameTarget and state.arrived
-            and flatDist(pos, wps[#wps]) <= math.max(CFG.arriveRadius * 3, 15)
+            and flatDist(pos, wps[#wps]) <= CFG.arriveRadius
         if stillThere then
             state.wpIndex = #wps
+            -- Same target re-sent with a slightly different final point:
+            -- keep the unseated warp character on the exact marker.
+            if not rig.seated and rig.root and state.routeTargetPos then
+                local p = rig.root.Position
+                local snap = Vector3.new(state.routeTargetPos.X, p.Y, state.routeTargetPos.Z)
+                pcall(function()
+                    rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
+                end)
+            end
         else
             state.wpIndex = nearestWaypointIndex(pos, wps)
             state.arrived = false
@@ -2766,12 +2787,18 @@ function driveTick(dt, rig)
     -- Prefer the route's TargetPosition for the final approach.
     if isFinal and state.routeTargetPos then
         local rt = state.routeTargetPos
-        if flatDist(target, rt) <= 30 then
+        if flatDist(target, rt) <= 60 then
             target = rt
             d = flatDist(pos, target)
         end
     end
-    if isFinal and d <= CFG.arriveRadius then
+    local arriveDist = CFG.arriveRadius
+    if isFinal and not rig.seated then
+        -- On foot (Fly/Teleport/Humanoid) the marker can sit across a curb;
+        -- snap from a slightly wider radius instead of stopping short.
+        arriveDist = math.max(arriveDist, 12)
+    end
+    if isFinal and d <= arriveDist then
         -- Warp modes move the unseated character; land exactly on the marker
         -- instead of stopping at the 5-stud arrive radius.
         if not rig.seated and rig.root then
@@ -2792,7 +2819,8 @@ function driveTick(dt, rig)
         state.spawnAttempts = 0
         state.mountWarned = false
         log("action", "Arrived at " .. tostring(state.routeTargetName or "target") ..
-            (describeLeg(state.route) ~= "" and (" (" .. describeLeg(state.route) .. ")") or ""))
+            (describeLeg(state.route) ~= "" and (" (" .. describeLeg(state.route) .. ")") or "") ..
+            string.format("  d=%.1f target=%s", d, tostring(state.routeTargetPos)))
         if isMerchantRoute(state.route) then
             beginShopSequence(rig)
         end
@@ -3162,6 +3190,18 @@ on(RunService.Heartbeat, function(dt)
 
     if CFG.autoDrive and CFG.driverMode ~= "None" then
         if state.arrived then
+            -- Keep an unseated character centered on the exact marker while
+            -- waiting (route re-sends can move the last waypoint a few studs).
+            if not rig.seated and state.routeTargetPos then
+                local pos = rig.root.Position
+                local d = flatDist(pos, state.routeTargetPos)
+                if d > 1.5 and d <= 20 then
+                    local snap = Vector3.new(state.routeTargetPos.X, pos.Y, state.routeTargetPos.Z)
+                    pcall(function()
+                        rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
+                    end)
+                end
+            end
             -- Do not cancel a mount walk with an on-foot MoveTo.
             if rig.seated or not CFG.autoMount then
                 stopMotion(rig)
