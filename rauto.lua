@@ -49,6 +49,7 @@ local CFG = {
     autoDialogue = true,
     autoDrive = true,
     autoShop = true,
+    collectAirdrop = true,
     goldenOnly = false,
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
@@ -132,6 +133,13 @@ local state = {
     pickupNotReadyUntil = 0,
     promptHoldUntil = 0,
     lastPromptName = nil,
+    airdropPending = false,
+    airdropBusy = false,
+    airdropPos = nil,
+    airdropAnnouncedAt = 0,
+    airdropStartAt = 0,
+    airdropNextAt = 0,
+    airdropReachedAt = nil,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -1553,6 +1561,9 @@ function ensureOnline(force)
     if state.order and state.jobState ~= "OfferPending" and not force then
         return
     end
+    if (state.airdropBusy or state.airdropPending) and not force then
+        return
+    end
     local now = os.clock()
     if not force and now < state.nextOnlineAt then
         return
@@ -2207,6 +2218,9 @@ function scheduleAccept(order)
     if not CFG.enabled or not CFG.autoAccept then
         return
     end
+    if state.airdropBusy or state.airdropPending then
+        return
+    end
     if type(order) ~= "table" or order.OrderId == nil then
         return
     end
@@ -2609,6 +2623,83 @@ local function instancePos(inst)
     return nil
 end
 
+local function firstVector(t, depth)
+    if type(t) ~= "table" or (depth or 0) > 2 then
+        return nil
+    end
+    for k, v in pairs(t) do
+        local key = tostring(k):lower()
+        if typeof(v) == "Vector3"
+            and (key:find("pos") or key:find("loc") or key:find("target")) then
+            return v
+        end
+    end
+    for _, v in pairs(t) do
+        if typeof(v) == "Vector3" then
+            return v
+        elseif type(v) == "table" then
+            local p = firstVector(v, (depth or 0) + 1)
+            if p then
+                return p
+            end
+        end
+    end
+    return nil
+end
+
+local function findAirdropWorldPos()
+    local rig = getRig()
+    local pos = rig and rig.root.Position
+    local best, bestScore, bestD = nil, -1, math.huge
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("Model") or inst:IsA("BasePart") then
+            local name = inst.Name:lower()
+            local score = 0
+            if name:find("airdrop", 1, true) then
+                score = 3
+            elseif name:find("bonus", 1, true) then
+                score = 2
+            elseif name:find("paket", 1, true) then
+                score = 1
+            end
+            if score > 0 then
+                local p = instancePos(inst)
+                if p then
+                    local d = pos and (p - pos).Magnitude or 0
+                    if score > bestScore or (score == bestScore and d < bestD) then
+                        best, bestScore, bestD = p, score, d
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function dumpAirdropInfo(payload)
+    if type(payload) == "table" then
+        for k, v in pairs(payload) do
+            if typeof(v) == "Vector3" then
+                log("info", "Airdrop payload." .. tostring(k) .. " = " .. tostring(v))
+            elseif type(v) ~= "table" then
+                log("info", "Airdrop payload." .. tostring(k) .. " = " .. tostring(v))
+            end
+        end
+    end
+    if type(state.full) == "table" then
+        for k, v in pairs(state.full) do
+            local key = tostring(k):lower()
+            if key:find("bonus") or key:find("air") or key:find("drop") or key:find("package") then
+                if typeof(v) == "Vector3" then
+                    log("info", "Airdrop state." .. tostring(k) .. " = " .. tostring(v))
+                elseif type(v) ~= "table" then
+                    log("info", "Airdrop state." .. tostring(k) .. " = " .. tostring(v))
+                end
+            end
+        end
+    end
+end
+
 local function findShopNpc()
     local runtime = workspace:FindFirstChild("RojekRuntime")
     local staff = runtime and runtime:FindFirstChild("ShopStaff")
@@ -2813,7 +2904,8 @@ local function triggerHandoverPrompt(npc)
                 or text:find("barang", 1, true) or text:find("greet", 1, true)
                 or text:find("sapa", 1, true) or text:find("deliver", 1, true)
                 or text:find("antar", 1, true) or text:find("kirim", 1, true)
-                or text:find("dropoff", 1, true)
+                or text:find("dropoff", 1, true) or text:find("claim", 1, true)
+                or text:find("klaim", 1, true) or text:find("bonus", 1, true)
             if handover and not shopPrompt then
                 return holdPrompt(inst)
             end
@@ -2860,7 +2952,8 @@ local function triggerNearbyHandoverPrompt(rig)
                 or text:find("barang", 1, true) or text:find("greet", 1, true)
                 or text:find("sapa", 1, true) or text:find("deliver", 1, true)
                 or text:find("antar", 1, true) or text:find("kirim", 1, true)
-                or text:find("dropoff", 1, true)
+                or text:find("dropoff", 1, true) or text:find("claim", 1, true)
+                or text:find("klaim", 1, true) or text:find("bonus", 1, true)
             if handover and not shopPrompt then
                 local p = promptPosition(inst)
                 if p then
@@ -2876,6 +2969,77 @@ local function triggerNearbyHandoverPrompt(rig)
         return false
     end
     return holdPrompt(best)
+end
+
+local function updateAirdrop(rig)
+    local now = os.clock()
+    if not CFG.collectAirdrop or (now - state.airdropAnnouncedAt > 240) then
+        state.airdropBusy = false
+        state.airdropPending = false
+        state.airdropPos = nil
+        if rig and rig.hum then
+            pcall(function()
+                rig.hum.PlatformStand = false
+            end)
+        end
+        return
+    end
+    if not state.airdropPos then
+        log("warn", "Airdrop: no position found - skipping")
+        state.airdropBusy = false
+        state.airdropPending = false
+        return
+    end
+    if rig.seated then
+        warpDismount(rig)
+        return
+    end
+    pcall(function()
+        rig.hum.PlatformStand = true
+    end)
+
+    local pos = rig.root.Position
+    local d = flatDist(pos, state.airdropPos)
+    if d <= 8 then
+        if not state.airdropReachedAt then
+            state.airdropReachedAt = now
+            log("action", "Airdrop: arrived, collecting")
+        end
+        pcall(function()
+            rig.hum:MoveTo(rig.root.Position)
+        end)
+        if now >= state.airdropNextAt then
+            state.airdropNextAt = now + 1.5
+            triggerNearbyHandoverPrompt(rig)
+        end
+        if now - state.airdropReachedAt > 6 then
+            log("action", "Airdrop: collection window done")
+            state.airdropBusy = false
+            state.airdropPending = false
+            state.airdropPos = nil
+            state.airdropReachedAt = nil
+            pcall(function()
+                rig.hum.PlatformStand = false
+            end)
+        end
+        return
+    end
+
+    if now < state.airdropNextAt then
+        return
+    end
+    state.airdropNextAt = now + 0.35
+    local dir = flatDir(pos, state.airdropPos)
+    if dir.Magnitude < 0.01 then
+        return
+    end
+    local step = math.min(d, 60)
+    local newPos = pos + dir * step
+    rig.root.CFrame = CFrame.lookAt(newPos, newPos + dir)
+    pcall(function()
+        rig.root.AssemblyLinearVelocity = Vector3.zero
+        rig.root.AssemblyAngularVelocity = Vector3.zero
+    end)
 end
 
 function updateShop(rig)
@@ -3387,6 +3551,15 @@ if R.Notification then
                 state.pickupPromptAt = 0
                 state.lastDialogueKey = nil
             end
+            local isBonus = lower:find("paket bonus", 1, true) or lower:find("airdrop", 1, true)
+                or lower:find("bonus package", 1, true) or lower:find("paket hadiah", 1, true)
+            if isBonus then
+                state.airdropPending = true
+                state.airdropAnnouncedAt = os.clock()
+                state.airdropPos = firstVector(payload) or findAirdropWorldPos()
+                log("action", "Airdrop queued: " .. tostring(state.airdropPos))
+                dumpAirdropInfo(payload)
+            end
         end
     end)
 end
@@ -3444,6 +3617,29 @@ on(RunService.Heartbeat, function(dt)
         return
     end
     state.seated = rig.seated
+
+    -- Collect a queued bonus package only between orders. The order is
+    -- cleared on reward; then we leave the normal route and warp to it.
+    if state.airdropPending and not state.airdropBusy and not state.order then
+        if os.clock() - state.airdropAnnouncedAt <= 240 then
+            if not state.airdropPos then
+                state.airdropPos = findAirdropWorldPos()
+            end
+            state.airdropPending = false
+            state.airdropBusy = true
+            state.airdropStartAt = os.clock()
+            state.airdropNextAt = 0
+            state.airdropReachedAt = nil
+            log("action", "Airdrop: heading to " .. tostring(state.airdropPos or "unknown"))
+        else
+            state.airdropPending = false
+            log("info", "Airdrop expired")
+        end
+    end
+    if state.airdropBusy then
+        updateAirdrop(rig)
+        return
+    end
 
     local shopActive = state.shopPhase ~= nil
     if shopActive then
@@ -3666,6 +3862,13 @@ local function dumpPrompts()
     log("info", "DumpPrompts: " .. count .. " nearby prompts")
 end
 
+local function dumpAirdrop()
+    log("info", string.format("Airdrop: pending=%s busy=%s pos=%s",
+        tostring(state.airdropPending), tostring(state.airdropBusy), tostring(state.airdropPos)))
+    log("info", "Airdrop world scan: " .. tostring(findAirdropWorldPos()))
+    dumpAirdropInfo(state.full)
+end
+
 _G.RojekAuto = {
     Destroy = destroy,
     Config = CFG,
@@ -3679,10 +3882,11 @@ _G.RojekAuto = {
     end,
     DumpPhone = dumpPhoneButtons,
     DumpPrompts = dumpPrompts,
+    DumpAirdrop = dumpAirdrop,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.3: safe TakePosition stand, startup shop, ready-wait, prompt hold.")
+log("info", "Build 0.4.4: airdrop collector, safe TakePosition, startup shop, prompt hold.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
