@@ -125,6 +125,7 @@ local state = {
     shopPathAt = 0,
     shopPathBusy = false,
     shopPromptAt = 0,
+    pickupPromptAt = 0,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -318,6 +319,11 @@ local function isMerchantRoute(route)
     end
     route = route or state.route
     if type(route) ~= "table" then
+        return false
+    end
+    -- Rosend pickup is the sender's address, not a shop counter. Do not run
+    -- the cashier/walk sequence there; wait for the handover dialogue.
+    if state.service == "Rosend" then
         return false
     end
     return tostring(route.TargetLocationId or "") == tostring(state.order.PickupLocationId or "")
@@ -1824,6 +1830,7 @@ function setRoute(route)
     end
     local sig = tostring(route.TargetLocationId) .. "|" .. table.concat(parts, ";")
     local changed = sig ~= state.routeSig
+    local prevTarget = tostring(state.routeTargetId or "")
 
     state.route = route
     state.waypoints = wps
@@ -1847,8 +1854,17 @@ function setRoute(route)
     if changed and #wps > 0 then
         local rig = getRig()
         local pos = rig and rig.root.Position or Vector3.new(0, 0, 0)
-        state.wpIndex = nearestWaypointIndex(pos, wps)
-        state.arrived = false
+        local sameTarget = prevTarget ~= "" and prevTarget == tostring(route.TargetLocationId or "")
+        -- The server re-sends the route while the order is being prepared.
+        -- Do not reset arrival and drive off again if we are already there.
+        local stillThere = sameTarget and state.arrived
+            and flatDist(pos, wps[#wps]) <= math.max(CFG.arriveRadius * 3, 15)
+        if stillThere then
+            state.wpIndex = #wps
+        else
+            state.wpIndex = nearestWaypointIndex(pos, wps)
+            state.arrived = false
+        end
         state.stuckSince = nil
         state.reverseUntil = 0
         local leg = describeLeg(route)
@@ -1893,7 +1909,7 @@ local function pickDialogueOption(payload)
         end
     end
     if state.jobState == "ToPickup" then
-        local choice = findId("board", "naik", "geton", "iya", "yes")
+        local choice = findId("take", "ambil", "terima", "board", "naik", "geton", "iya", "yes")
         if choice then
             return choice
         end
@@ -2409,7 +2425,7 @@ local function findShopNpc()
                 end
                 if score > 0 then
                     local d = pos and (p - pos).Magnitude or 0
-                    if score > bestScore or (score == bestScore and d < bestDist) then
+                    if d <= 100 and (score > bestScore or (score == bestScore and d < bestDist)) then
                         best, bestScore, bestDist = inst, score, d
                     end
                 end
@@ -2425,9 +2441,17 @@ local function findShopNpc()
     local customers = runtime and runtime:FindFirstChild("Customers")
     local orderId = state.order and tostring(state.order.OrderId or "") or ""
     if customers then
+        local targetPos = state.route and state.route.TargetPosition
         for _, inst in ipairs(customers:GetDescendants()) do
             if inst:IsA("Model") and orderId ~= "" and inst.Name:find(orderId, 1, true) then
-                return inst
+                local p = instancePos(inst)
+                -- Only the sender standing at THIS pickup. The recipient
+                -- model also carries the order id, but lives at the dropoff;
+                -- walking to it sent the character across the map.
+                if p and (typeof(targetPos) ~= "Vector3"
+                    or (p - targetPos).Magnitude <= 60) then
+                    return inst
+                end
             end
         end
         local best, bestD = nil, nil
@@ -2528,6 +2552,38 @@ local function beginShopSequence(rig)
         end
     end)
 end
+local function triggerHandoverPrompt(npc)
+    if not npc or not npc.Parent then
+        return false
+    end
+    for _, inst in ipairs(npc:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") and inst.Enabled then
+            local text = (tostring(inst.ActionText) .. " " .. tostring(inst.ObjectText)):lower()
+            local shopPrompt = text:find("shop", 1, true) or text:find("buy", 1, true)
+                or text:find("beli", 1, true) or text:find("store", 1, true)
+                or text:find("toko", 1, true)
+            local handover = text:find("take", 1, true) or text:find("ambil", 1, true)
+                or text:find("order", 1, true) or text:find("pesanan", 1, true)
+                or text:find("serah", 1, true) or text:find("pickup", 1, true)
+                or text:find("jemput", 1, true) or text:find("paket", 1, true)
+                or text:find("barang", 1, true) or text:find("greet", 1, true)
+                or text:find("sapa", 1, true)
+            if handover and not shopPrompt then
+                pcall(function()
+                    inst:InputHoldBegin()
+                    task.delay(0.2, function()
+                        pcall(function()
+                            inst:InputHoldEnd()
+                        end)
+                    end)
+                end)
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function updateShop(rig)
     if not state.shopPhase then
         return
@@ -2567,30 +2623,7 @@ function updateShop(rig)
         -- prompt; holding that opens the grocery UI instead of the order.
         if npc and now >= state.shopPromptAt then
             state.shopPromptAt = now + 1.5
-            for _, inst in ipairs(npc:GetDescendants()) do
-                if inst:IsA("ProximityPrompt") and inst.Enabled then
-                    local text = (tostring(inst.ActionText) .. " " .. tostring(inst.ObjectText)):lower()
-                    local shopPrompt = text:find("shop", 1, true) or text:find("buy", 1, true)
-                        or text:find("beli", 1, true) or text:find("store", 1, true)
-                        or text:find("toko", 1, true)
-                    local handover = text:find("take", 1, true) or text:find("ambil", 1, true)
-                        or text:find("order", 1, true) or text:find("pesanan", 1, true)
-                        or text:find("serah", 1, true) or text:find("pickup", 1, true)
-                        or text:find("jemput", 1, true) or text:find("paket", 1, true)
-                        or text:find("barang", 1, true)
-                    if handover and not shopPrompt then
-                        pcall(function()
-                            inst:InputHoldBegin()
-                            task.delay(0.2, function()
-                                pcall(function()
-                                    inst:InputHoldEnd()
-                                end)
-                            end)
-                        end)
-                        break
-                    end
-                end
-            end
+            triggerHandoverPrompt(npc)
         end
         if now - state.shopTalkAt > 12 and not state.shopWarned then
             state.shopWarned = true
@@ -3111,6 +3144,20 @@ on(RunService.Heartbeat, function(dt)
 
     if state.shopPhase then
         return
+    end
+
+    -- Pickups without a shop counter (Rosend sender house, Rojek passenger)
+    -- just need the nearby handover/greet prompt. Do not pathfind away.
+    if state.arrived and state.jobState == "ToPickup" then
+        local now = os.clock()
+        if now >= state.pickupPromptAt then
+            state.pickupPromptAt = now + 2
+            local npc = findShopNpc()
+            local p = npc and instancePos(npc)
+            if p and (p - rig.root.Position).Magnitude <= 20 then
+                triggerHandoverPrompt(npc)
+            end
+        end
     end
 
     if CFG.autoDrive and CFG.driverMode ~= "None" then

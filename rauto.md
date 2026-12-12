@@ -22,8 +22,9 @@ Single-file executor script with a wide in-game panel for the Rojek client captu
 2. **Accept** — `OfferPending` → `AcceptOffer {OrderId}` after a short mount head start.
 3. **Drive** — follows `RouteUpdate` / `StateSync.ActiveRoute` waypoints; latest route wins, including mid-leg reroutes.
 4. **Rojek** — pickup dialogue (`board`) → dropoff → hold for `RewardFx`.
-5. **Rofood / Rosend / Romart** — merchant leg → dismount → walk to cashier/sender → `take` dialogue → remount → **new route** to the customer → dropoff → reward.
-6. Rombongan / `SecondLocationId` orders add another dropoff leg; it is handled by simply following the next server route.
+5. **Rofood / Romart** — merchant leg → dismount → walk to cashier → `take` dialogue → remount → **new route** to the customer → dropoff → reward.
+6. **Rosend** — stop at the sender address and wait for the handover prompt/dialogue; there is no cashier to walk to.
+7. Rombongan / `SecondLocationId` orders add another dropoff leg; it is handled by simply following the next server route.
 
 ## GUI
 
