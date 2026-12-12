@@ -1328,7 +1328,7 @@ state.refreshStockView = function(force)
             local reason = type(snap) == "table" and snap.Reason or snap
             state.stockWaiting = reason == "Wait"
             local wait = state.stockWaiting and state.nextExchangeWait(snap) or nil
-            state.stockNextRefreshAt = os.clock() + (wait or (state.stockWaiting and 1 or 2))
+            state.stockNextRefreshAt = os.clock() + (wait or 2)
             if state.stockStatus then
                 state.stockStatus.Text = state.stockWaiting
                     and (wait and string.format("Waiting %.1fs for the next update...", wait)
@@ -2419,6 +2419,9 @@ state.nextExchangeWait = function(snap)
     end
     if not nextUpdate then
         return nil
+    end
+    if nextUpdate < 1000000000 then
+        return math.clamp(nextUpdate + 0.35, 0.5, 5)
     end
     local now = os.time()
     local ok, t = pcall(function()
