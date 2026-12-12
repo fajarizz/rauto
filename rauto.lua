@@ -2622,6 +2622,12 @@ function applyState(snapshot)
         local rig = getRig()
         if rig and flatDist(rig.root.Position, state.routeTargetPos) <= 25 then
             state.arrived = true
+            exitFly()
+            state.arrivePos = safeArrivePos(state.routeTargetPos, rig.root.Position)
+            pcall(function()
+                rig.root.CFrame = CFrame.lookAt(state.arrivePos,
+                    state.arrivePos + rig.root.CFrame.LookVector)
+            end)
         end
     end
 
@@ -3081,6 +3087,7 @@ local function beginShopSequence(rig)
     if state.shopPhase or not CFG.autoShop then
         return
     end
+    exitFly()
     state.shopPhase = "Dismounting"
     state.shopStartedAt = os.clock()
     state.shopNpc = nil
@@ -4061,13 +4068,17 @@ on(RunService.Heartbeat, function(dt)
 
     if CFG.autoDrive and CFG.driverMode ~= "None" then
         if state.arrived then
-            -- Keep an unseated character on the safe stand-off spot while
-            -- waiting; do not pin it into the door/wall.
-            if not rig.seated and state.arrivePos then
+            -- Descend from warp hover and hold the exact marker on the ground.
+            local aim = state.arrivePos or state.routeTargetPos
+            if not rig.seated and aim then
+                if state.flyActive then
+                    exitFly()
+                end
                 local pos = rig.root.Position
-                local d = flatDist(pos, state.arrivePos)
-                if d > 2 and d <= 20 then
-                    local snap = Vector3.new(state.arrivePos.X, pos.Y, state.arrivePos.Z)
+                local gy = groundYAt(aim.X, aim.Z, aim.Y)
+                local y = gy and (gy + 3) or pos.Y
+                local snap = Vector3.new(aim.X, y, aim.Z)
+                if flatDist(pos, snap) > 1 or math.abs(pos.Y - y) > 1 then
                     pcall(function()
                         rig.root.CFrame = CFrame.lookAt(snap, snap + rig.root.CFrame.LookVector)
                     end)
@@ -4284,6 +4295,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.15: far prompt activate, shop walk logs, LOS-off hold.")
+log("info", "Build 0.4.16: ground on latched arrival, no hover at dropoff.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
