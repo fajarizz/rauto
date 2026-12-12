@@ -4315,6 +4315,69 @@ local function dumpPrompts()
     log("info", "DumpPrompts: " .. count .. " nearby prompts")
 end
 
+local function dumpTableKeys(prefix, t, depth, max)
+    if type(t) ~= "table" or (depth or 0) > 2 then
+        return
+    end
+    local n = 0
+    for k, v in pairs(t) do
+        n = n + 1
+        if n > (max or 60) then
+            break
+        end
+        local key = tostring(k)
+        if typeof(v) == "Vector3" then
+            log("info", prefix .. key .. " = " .. tostring(v))
+        elseif type(v) == "table" then
+            log("info", prefix .. key .. " = <table>")
+        else
+            log("info", prefix .. key .. " = " .. typeof(v) .. " " .. tostring(v))
+        end
+    end
+end
+
+local function dumpExchange()
+    local rojek = ReplicatedStorage:FindFirstChild("Rojek")
+    local remotes = rojek and rojek:FindFirstChild("Remotes")
+    if remotes then
+        for _, inst in ipairs(remotes:GetChildren()) do
+            log("info", "Remote: " .. inst.Name .. " (" .. inst.ClassName .. ")")
+        end
+        local ce = remotes:FindFirstChild("CityExchange")
+        if ce then
+            local ok, snap = pcall(function()
+                return ce:InvokeServer("Snapshot")
+            end)
+            if ok then
+                log("info", "CityExchange Snapshot:")
+                dumpTableKeys("  ", snap, 0, 80)
+                if type(snap) == "table" and type(snap.State) == "table" then
+                    log("info", "CityExchange Snapshot.State:")
+                    dumpTableKeys("  State.", snap.State, 1, 80)
+                end
+            else
+                log("warn", "CityExchange Snapshot failed: " .. tostring(snap))
+            end
+        else
+            log("warn", "CityExchange remote not found")
+        end
+    end
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local client = ps and ps:FindFirstChild("RojekClient")
+    local mod = client and client:FindFirstChild("CityExchangeController")
+    if mod then
+        local ok, ctrl = pcall(require, mod)
+        if ok and type(ctrl) == "table" then
+            log("info", "CityExchangeController keys:")
+            dumpTableKeys("  ", ctrl, 0, 100)
+        else
+            log("warn", "CityExchangeController require failed: " .. tostring(ctrl))
+        end
+    else
+        log("warn", "CityExchangeController not found")
+    end
+end
+
 local function dumpAirdrop()
     log("info", string.format("Airdrop: pending=%s busy=%s area=%s pos=%s",
         tostring(state.airdropPending), tostring(state.airdropBusy),
@@ -4406,14 +4469,16 @@ _G.RojekAuto = {
         inspectClientModule("AutoDriveController")
         inspectClientModule("NavigationController")
         inspectClientModule("AppController")
+        inspectClientModule("CityExchangeController")
     end,
     DumpPhone = dumpPhoneButtons,
     DumpPrompts = dumpPrompts,
     DumpAirdrop = dumpAirdrop,
+    DumpExchange = dumpExchange,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.20: dialogue/take retries, wall-aware path, prompt hold.")
+log("info", "Build 0.4.21: dialogue retries, wall path, DumpExchange/remotes.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
