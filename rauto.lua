@@ -1939,6 +1939,16 @@ function handleDialogue(payload)
         if not CFG.enabled or not CFG.autoDialogue then
             return
         end
+        -- After Fly/Teleport the bike is recalled at the pickup. Give Auto
+        -- Mount a moment to seat us before accepting the passenger.
+        local id = tostring(pick.Id or ""):lower()
+        if state.jobState == "ToPickup" and not state.shopPhase
+            and (id == "board" or id == "naik" or id == "geton") then
+            local started = os.clock()
+            while not state.seated and CFG.enabled and os.clock() - started < 3 do
+                task.wait(0.2)
+            end
+        end
         chooseDialogue(payload.Id, pick.Id)
         if state.shopPhase then
             state.shopFinishAt = os.clock() + 1.8
