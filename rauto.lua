@@ -188,6 +188,7 @@ local setOnline, ensureOnline, getRig, stopMotion, clearAlign, pullInitialState
 local exitFly
 local applyState, scheduleAccept, setRoute, handleDialogue, handleReward
 local tryMount, driveTick, updateShop
+local exchangeStatus
 
 -- ================================================================
 -- Palette (game UITheme)
@@ -796,7 +797,7 @@ local logHeader = make("Frame", {
 logHeader.Parent = logCard
 local logTitle = make("TextLabel", {
     Position = UDim2.fromOffset(10, 0),
-    Size = UDim2.new(1, -170, 1, 0),
+    Size = UDim2.new(1, -216, 1, 0),
     BackgroundTransparency = 1,
     Text = "Log",
     Font = Enum.Font.BuilderSansBold,
@@ -833,6 +834,7 @@ local function headerButton(text, xOffset)
     return b
 end
 
+local tradeBtn = headerButton("trade", -184)
 local onlineBtn = headerButton("online", -138)
 local copyBtn = headerButton("copy", -92)
 local clearBtn = headerButton("clear", -46)
@@ -1383,6 +1385,12 @@ function copyLogs()
     end
 end
 
+tradeBtn.Activated:Connect(function()
+    if exchangeStatus then
+        exchangeStatus()
+    end
+end)
+
 copyBtn.Activated:Connect(function()
     copyLogs()
 end)
@@ -1832,7 +1840,7 @@ end
 
 -- One-shot diagnostic: prints the exact sell/hold decision for every
 -- position using the same math as exchangeTick.
-local function exchangeStatus()
+function exchangeStatus()
     if not R.CityExchange then
         log("warn", "Exchange status: remote missing")
         return
@@ -5065,6 +5073,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.35: ExchangeStatus sell/hold diagnostics.")
+log("info", "Build 0.4.36: GUI 'trade' button prints exchange sell/hold status.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
