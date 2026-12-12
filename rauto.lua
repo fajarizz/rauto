@@ -50,6 +50,7 @@ local CFG = {
     autoDrive = true,
     autoShop = true,
     collectAirdrop = true,
+    airdropDebug = false,
     freeBox = true,
     goldenOnly = false,
     debug = true,
@@ -2954,7 +2955,7 @@ local function findAirdropWorldPos(area)
                     if score > bestScore or (score == bestScore and d < bestD) then
                         best, bestScore, bestD = p, score, d
                     end
-                    if shown < 10 then
+                    if shown < 10 and CFG.airdropDebug then
                         shown = shown + 1
                         log("info", "Airdrop candidate: " .. inst:GetFullName() ..
                             " @ " .. tostring(p) .. " score=" .. score)
@@ -2967,6 +2968,9 @@ local function findAirdropWorldPos(area)
 end
 
 local function dumpAirdropInfo(payload)
+    if not CFG.airdropDebug then
+        return
+    end
     if type(payload) == "table" then
         for k, v in pairs(payload) do
             if typeof(v) == "Vector3" then
@@ -3332,7 +3336,9 @@ local function updateAirdrop(rig)
         return
     end
     if not state.airdropPos then
-        log("warn", "Airdrop: no position found - skipping")
+        if CFG.airdropDebug then
+            log("warn", "Airdrop: no position found - skipping")
+        end
         state.airdropBusy = false
         state.airdropPending = false
         return
@@ -3350,7 +3356,9 @@ local function updateAirdrop(rig)
     if d <= 8 then
         if not state.airdropReachedAt then
             state.airdropReachedAt = now
-            log("action", "Airdrop: arrived, collecting")
+            if CFG.airdropDebug then
+                log("action", "Airdrop: arrived, collecting")
+            end
         end
         pcall(function()
             rig.hum:MoveTo(rig.root.Position)
@@ -3360,7 +3368,9 @@ local function updateAirdrop(rig)
             triggerNearbyHandoverPrompt(rig)
         end
         if now - state.airdropReachedAt > 6 then
-            log("action", "Airdrop: collection window done")
+            if CFG.airdropDebug then
+                log("action", "Airdrop: collection window done")
+            end
             state.airdropBusy = false
             state.airdropPending = false
             state.airdropPos = nil
@@ -3940,34 +3950,38 @@ if R.Notification then
                 state.airdropAnnouncedAt = os.clock()
                 state.airdropArea = area
                 state.airdropPos = firstVector(payload) or findAirdropWorldPos(area)
-                log("action", "Airdrop queued: " .. tostring(state.airdropPos) ..
-                    (area and (" area=" .. area) or ""))
+                if CFG.airdropDebug then
+                    log("action", "Airdrop queued: " .. tostring(state.airdropPos) ..
+                        (area and (" area=" .. area) or ""))
+                end
                 dumpAirdropInfo(payload)
 
                 -- The bonus model can spawn just after the toast. Diff the
                 -- workspace for 3s and log anything new.
-                state.airdropBaseline = {}
-                for _, inst in ipairs(workspace:GetDescendants()) do
-                    state.airdropBaseline[inst] = true
-                end
-                task.delay(3, function()
-                    if not state.airdropBaseline then
-                        return
-                    end
-                    local shown = 0
+                if CFG.airdropDebug then
+                    state.airdropBaseline = {}
                     for _, inst in ipairs(workspace:GetDescendants()) do
-                        if not state.airdropBaseline[inst]
-                            and (inst:IsA("Model") or inst:IsA("BasePart")
-                                or inst:IsA("BillboardGui") or inst:IsA("Beam")) then
-                            if shown < 20 then
-                                shown = shown + 1
-                                log("info", "Airdrop new world object: " .. inst:GetFullName() ..
-                                    " @ " .. tostring(instancePos(inst)))
+                        state.airdropBaseline[inst] = true
+                    end
+                    task.delay(3, function()
+                        if not state.airdropBaseline then
+                            return
+                        end
+                        local shown = 0
+                        for _, inst in ipairs(workspace:GetDescendants()) do
+                            if not state.airdropBaseline[inst]
+                                and (inst:IsA("Model") or inst:IsA("BasePart")
+                                    or inst:IsA("BillboardGui") or inst:IsA("Beam")) then
+                                if shown < 20 then
+                                    shown = shown + 1
+                                    log("info", "Airdrop new world object: " .. inst:GetFullName() ..
+                                        " @ " .. tostring(instancePos(inst)))
+                                end
                             end
                         end
-                    end
-                    state.airdropBaseline = nil
-                end)
+                        state.airdropBaseline = nil
+                    end)
+                end
             end
         end
     end)
@@ -4052,10 +4066,14 @@ on(RunService.Heartbeat, function(dt)
             state.airdropStartAt = os.clock()
             state.airdropNextAt = 0
             state.airdropReachedAt = nil
-            log("action", "Airdrop: heading to " .. tostring(state.airdropPos or "unknown"))
+            if CFG.airdropDebug then
+                log("action", "Airdrop: heading to " .. tostring(state.airdropPos or "unknown"))
+            end
         else
             state.airdropPending = false
-            log("info", "Airdrop expired")
+            if CFG.airdropDebug then
+                log("info", "Airdrop expired")
+            end
         end
     end
     if state.airdropBusy then
@@ -4510,7 +4528,49 @@ local function tradeExchange(quoteId)
     return ok, res
 end
 
+local function quoteTrade(args, delay)
+    local rojek = ReplicatedStorage:FindFirstChild("Rojek")
+    local remotes = rojek and rojek:FindFirstChild("Remotes")
+    local ce = remotes and remotes:FindFirstChild("CityExchange")
+    if not ce then
+        log("warn", "CityExchange remote not found")
+        return false
+    end
+    args = args or { Side = "buy", Symbol = "ZYR/RKC", Quantity = 1 }
+    local qok, qres = pcall(function()
+        return ce:InvokeServer("Quote", args)
+    end)
+    if not qok then
+        log("warn", "QuoteTrade quote failed: " .. tostring(qres))
+        return false
+    end
+    if type(qres) ~= "table" or not qres.Ok or type(qres.Quote) ~= "table" then
+        log("warn", "QuoteTrade rejected: " .. dumpValue(qres, 0))
+        return false
+    end
+    local q = qres.Quote
+    log("info", "QuoteTrade quote: " .. dumpValue(q, 0))
+    if delay and delay > 0 then
+        task.wait(delay)
+    end
+    if q.ExpiresAt and os.time() >= q.ExpiresAt then
+        log("warn", "QuoteTrade: quote expired before trade")
+        return false
+    end
+    local tok, tres = pcall(function()
+        return ce:InvokeServer("Trade", { QuoteId = q.Id })
+    end)
+    if tok then
+        log("info", "QuoteTrade trade: " .. dumpValue(tres, 0))
+    else
+        log("warn", "QuoteTrade trade failed: " .. tostring(tres))
+    end
+    return tok, tres
+end
+
 local function dumpAirdrop()
+    local prevDebug = CFG.airdropDebug
+    CFG.airdropDebug = true
     log("info", string.format("Airdrop: pending=%s busy=%s area=%s pos=%s",
         tostring(state.airdropPending), tostring(state.airdropBusy),
         tostring(state.airdropArea), tostring(state.airdropPos)))
@@ -4578,7 +4638,8 @@ local function dumpAirdrop()
 
     local ps = LocalPlayer:FindFirstChild("PlayerScripts")
     local client = ps and ps:FindFirstChild("RojekClient")
-    local mc = client and client:FindFirstChild("MapController")    if mc then
+    local mc = client and client:FindFirstChild("MapController")
+    if mc then
         local ok, mod = pcall(require, mc)
         if ok and type(mod) == "table" then
             for _, key in ipairs({ "CenterWorldPos", "Zoom", "Viewport", "Canvas",
@@ -4588,6 +4649,7 @@ local function dumpAirdrop()
             end
         end
     end
+    CFG.airdropDebug = prevDebug
 end
 
 _G.RojekAuto = {
@@ -4609,10 +4671,11 @@ _G.RojekAuto = {
     HookExchange = hookExchange,
     QuoteExchange = quoteExchange,
     TradeExchange = tradeExchange,
+    QuoteTrade = quoteTrade,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.24: Quote/Trade helpers for quote-lock testing.")
+log("info", "Build 0.4.26: airdrop logs off by default; QuoteTrade test helper.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
