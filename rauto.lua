@@ -1170,6 +1170,11 @@ state.buildStockView = function(parent)
                     tostring(ns.Balance))
                 log("reward", string.format("Manual exchange %s %s x%d OK",
                     side, symbol, quantity))
+                if type(tres.State) == "table"
+                    and type(tres.State.Stocks) == "table"
+                    and state.renderStockView then
+                    state.renderStockView({ Ok = true, State = tres.State })
+                end
                 state.stockDirty = true
                 if state.refreshStockView then
                     state.refreshStockView(true)
