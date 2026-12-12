@@ -130,6 +130,7 @@ local state = {
     shopPromptAt = 0,
     pickupPromptAt = 0,
     promptHoldUntil = 0,
+    lastPromptName = nil,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -2714,7 +2715,13 @@ local function holdPrompt(prompt)
     end
     -- TAKE ORDER / handover prompts can have a real HoldDuration. The old
     -- fixed 0.2s release never filled the ring, so the prompt never fired.
-    local hold = tonumber(prompt.HoldDuration) or 0
+    -- Keep a minimum hold too: some prompts report 0 but still animate.
+    local hold = math.max(tonumber(prompt.HoldDuration) or 0, 1.2)
+    if state.lastPromptName ~= tostring(prompt.ActionText) then
+        state.lastPromptName = tostring(prompt.ActionText)
+        log("action", string.format("Holding prompt %s (%.1fs)",
+            tostring(prompt.ActionText or "?"), hold))
+    end
     state.promptHoldUntil = now + math.max(hold + 0.3, 0.4)
     pcall(function()
         prompt:InputHoldBegin()
@@ -2753,6 +2760,21 @@ local function triggerHandoverPrompt(npc)
     return false
 end
 
+local function promptPosition(prompt)
+    local node = prompt and prompt.Parent
+    if not node then
+        return nil
+    end
+    if node:IsA("BasePart") then
+        return node.Position
+    end
+    if node:IsA("Attachment") then
+        return node.WorldPosition
+    end
+    local part = node:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
 local function triggerNearbyHandoverPrompt(rig)
     if not rig or not rig.root then
         return false
@@ -2778,7 +2800,7 @@ local function triggerNearbyHandoverPrompt(rig)
                 or text:find("antar", 1, true) or text:find("kirim", 1, true)
                 or text:find("dropoff", 1, true)
             if handover and not shopPrompt then
-                local p = instancePos(inst.Parent)
+                local p = promptPosition(inst)
                 if p then
                     local d = (p - pos).Magnitude
                     if d <= 20 and (not bestD or d < bestD) then
@@ -2859,7 +2881,7 @@ function updateShop(rig)
         return
     end
 
-    if not state.shopTargetPos and now >= state.shopNpcScanAt then
+    if now >= state.shopNpcScanAt then
         state.shopNpcScanAt = now + 3
         local npc = findShopNpc()
         if npc then
@@ -3533,6 +3555,31 @@ local function dumpPhoneButtons()
     log("info", "DumpPhone: " .. count .. " visible buttons")
 end
 
+local function dumpPrompts()
+    local rig = getRig()
+    local pos = rig and rig.root.Position
+    local count = 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") then
+            local p = promptPosition(inst)
+            local d = p and pos and (p - pos).Magnitude or -1
+            if d >= 0 and d <= 50 then
+                log("info", string.format(
+                    "%s | %q | %q | hold=%.2f | enabled=%s | d=%.0f",
+                    inst:GetFullName(),
+                    tostring(inst.ActionText),
+                    tostring(inst.ObjectText),
+                    tonumber(inst.HoldDuration) or 0,
+                    tostring(inst.Enabled),
+                    d
+                ))
+                count = count + 1
+            end
+        end
+    end
+    log("info", "DumpPrompts: " .. count .. " nearby prompts")
+end
+
 _G.RojekAuto = {
     Destroy = destroy,
     Config = CFG,
@@ -3545,6 +3592,7 @@ _G.RojekAuto = {
         inspectClientModule("AppController")
     end,
     DumpPhone = dumpPhoneButtons,
+    DumpPrompts = dumpPrompts,
 }
 
 updateStatus()
