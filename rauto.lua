@@ -136,6 +136,7 @@ local state = {
     airdropPending = false,
     airdropBusy = false,
     airdropPos = nil,
+    airdropArea = nil,
     airdropAnnouncedAt = 0,
     airdropStartAt = 0,
     airdropNextAt = 0,
@@ -1594,6 +1595,21 @@ function ensureOnline(force)
     end
 end
 
+local function restoreCamera()
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    pcall(function()
+        cam.CameraType = Enum.CameraType.Custom
+        if hum then
+            cam.CameraSubject = hum
+        end
+    end)
+end
+
 local function closeDialogueUI()
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     local gui = pg and pg:FindFirstChild("RojekDialogue")
@@ -1603,6 +1619,9 @@ local function closeDialogueUI()
             card.Visible = false
         end)
     end
+    -- The game's dialogue controller locks a scripted camera while the card
+    -- is open; firing the remote skips its restore callback.
+    restoreCamera()
 end
 
 local function chooseDialogue(dialogueId, optionId)
@@ -2094,6 +2113,10 @@ function handleDialogue(payload)
         if isNotReadyText(payload.Text) then
             state.pickupNotReadyUntil = os.clock() + 8
             state.pickupPromptAt = state.pickupNotReadyUntil
+            local again = pickDialogueOption(payload)
+            if again then
+                chooseDialogue(payload.Id, again.Id)
+            end
         end
         closeDialogueUI()
         return
@@ -2134,9 +2157,9 @@ function handleDialogue(payload)
             end
         end
         local sent = chooseDialogue(payload.Id, pick.Id)
-        if sent and state.shopPhase then
-            -- Stop the prompt scanner from reopening the same dialogue while
-            -- we wait for the server's next state.
+        if sent and state.shopPhase and not notReady then
+            -- Only a real handover advances the shop. The "still being
+            -- prepared" reply must leave us waiting at the counter.
             state.shopPhase = "Finishing"
             state.shopFinishAt = os.clock() + 1.8
         end
@@ -2647,27 +2670,37 @@ local function firstVector(t, depth)
     return nil
 end
 
-local function findAirdropWorldPos()
+local function findAirdropWorldPos(area)
     local rig = getRig()
     local pos = rig and rig.root.Position
+    local areaFlat = tostring(area or ""):lower():gsub("%s+", "")
     local best, bestScore, bestD = nil, -1, math.huge
+    local shown = 0
     for _, inst in ipairs(workspace:GetDescendants()) do
         if inst:IsA("Model") or inst:IsA("BasePart") then
             local name = inst.Name:lower()
+            local nameFlat = name:gsub("%s+", "")
             local score = 0
-            if name:find("airdrop", 1, true) then
-                score = 3
+            if name:find("airdrop", 1, true) or nameFlat:find("airdrop", 1, true)
+                or nameFlat:find("bonuspackage", 1, true)
+                or nameFlat:find("paketbonus", 1, true) then
+                score = 5
             elseif name:find("bonus", 1, true) then
+                score = 3
+            elseif areaFlat ~= "" and nameFlat:find(areaFlat, 1, true) then
                 score = 2
-            elseif name:find("paket", 1, true) then
-                score = 1
             end
             if score > 0 then
                 local p = instancePos(inst)
-                if p then
+                if p and p.Magnitude > 1 then
                     local d = pos and (p - pos).Magnitude or 0
                     if score > bestScore or (score == bestScore and d < bestD) then
                         best, bestScore, bestD = p, score, d
+                    end
+                    if shown < 8 then
+                        shown = shown + 1
+                        log("info", "Airdrop candidate: " .. inst:GetFullName() ..
+                            " @ " .. tostring(p) .. " score=" .. score)
                     end
                 end
             end
@@ -3554,10 +3587,16 @@ if R.Notification then
             local isBonus = lower:find("paket bonus", 1, true) or lower:find("airdrop", 1, true)
                 or lower:find("bonus package", 1, true) or lower:find("paket hadiah", 1, true)
             if isBonus then
+                local area = msg:match("[Dd]i%s+([^!%.]+)")
+                if area then
+                    area = area:gsub("%s+$", "")
+                end
                 state.airdropPending = true
                 state.airdropAnnouncedAt = os.clock()
-                state.airdropPos = firstVector(payload) or findAirdropWorldPos()
-                log("action", "Airdrop queued: " .. tostring(state.airdropPos))
+                state.airdropArea = area
+                state.airdropPos = firstVector(payload) or findAirdropWorldPos(area)
+                log("action", "Airdrop queued: " .. tostring(state.airdropPos) ..
+                    (area and (" area=" .. area) or ""))
                 dumpAirdropInfo(payload)
             end
         end
@@ -3623,7 +3662,7 @@ on(RunService.Heartbeat, function(dt)
     if state.airdropPending and not state.airdropBusy and not state.order then
         if os.clock() - state.airdropAnnouncedAt <= 240 then
             if not state.airdropPos then
-                state.airdropPos = findAirdropWorldPos()
+                state.airdropPos = findAirdropWorldPos(state.airdropArea)
             end
             state.airdropPending = false
             state.airdropBusy = true
@@ -3863,9 +3902,10 @@ local function dumpPrompts()
 end
 
 local function dumpAirdrop()
-    log("info", string.format("Airdrop: pending=%s busy=%s pos=%s",
-        tostring(state.airdropPending), tostring(state.airdropBusy), tostring(state.airdropPos)))
-    log("info", "Airdrop world scan: " .. tostring(findAirdropWorldPos()))
+    log("info", string.format("Airdrop: pending=%s busy=%s area=%s pos=%s",
+        tostring(state.airdropPending), tostring(state.airdropBusy),
+        tostring(state.airdropArea), tostring(state.airdropPos)))
+    log("info", "Airdrop world scan: " .. tostring(findAirdropWorldPos(state.airdropArea)))
     dumpAirdropInfo(state.full)
 end
 
@@ -3887,6 +3927,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.4: airdrop collector, safe TakePosition, startup shop, prompt hold.")
+log("info", "Build 0.4.5: camera restore, not-ready wait, airdrop area scan.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
