@@ -4263,26 +4263,55 @@ local function dumpAirdrop()
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     local gui = pg and pg:FindFirstChild("RojekGui")
     if gui then
+        local markers = gui:FindFirstChild("MarkersLayer", true)
+        if markers then
+            for _, inst in ipairs(markers:GetDescendants()) do
+                if inst:IsA("GuiObject") then
+                    log("info", "Airdrop marker GUI: " .. inst:GetFullName() ..
+                        " visible=" .. tostring(inst.Visible) ..
+                        " pos=" .. tostring(inst.AbsolutePosition) ..
+                        " size=" .. tostring(inst.AbsoluteSize))
+                    for ak, av in pairs(inst:GetAttributes()) do
+                        log("info", "  attr " .. tostring(ak) .. " = " .. tostring(av))
+                    end
+                end
+            end
+        end
         local shown = 0
         for _, inst in ipairs(gui:GetDescendants()) do
             if inst:IsA("GuiObject") then
                 local name = inst.Name:lower()
-                if name:find("bonus") or name:find("airdrop") or name:find("marker")
-                    or name:find("radar") or name:find("map") then
-                    if shown < 25 then
-                        shown = shown + 1
-                        log("info", "Airdrop GUI: " .. inst:GetFullName() ..
-                            " visible=" .. tostring(inst.Visible) ..
-                            " pos=" .. tostring(inst.AbsolutePosition))
-                        for ak, av in pairs(inst:GetAttributes()) do
-                            log("info", "  attr " .. tostring(ak) .. " = " .. tostring(av))
+                if not name:find("maptile", 1, true) and not name:find("routeseg", 1, true) then
+                    if name:find("bonus") or name:find("airdrop") or name:find("marker")
+                        or name:find("radar") or name:find("blip") or name:find("special") then
+                        if shown < 25 then
+                            shown = shown + 1
+                            log("info", "Airdrop GUI: " .. inst:GetFullName() ..
+                                " visible=" .. tostring(inst.Visible) ..
+                                " pos=" .. tostring(inst.AbsolutePosition))
+                            for ak, av in pairs(inst:GetAttributes()) do
+                                log("info", "  attr " .. tostring(ak) .. " = " .. tostring(av))
+                            end
                         end
                     end
                 end
             end
         end
     end
-    dumpAirdropInfo(state.full)
+
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local client = ps and ps:FindFirstChild("RojekClient")
+    local mc = client and client:FindFirstChild("MapController")
+    if mc then
+        local ok, mod = pcall(require, mc)
+        if ok and type(mod) == "table" then
+            for _, key in ipairs({ "CenterWorldPos", "Zoom", "Viewport", "Canvas",
+                "WorldToNormalized", "WorldToCanvasPixels" }) do
+                local v = mod[key]
+                log("info", "Airdrop map." .. key .. " = " .. typeof(v) .. " " .. tostring(v))
+            end
+        end
+    end
 end
 
 _G.RojekAuto = {
@@ -4303,6 +4332,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.17: ignore other players' bonus claims, prompt/ground fixes.")
+log("info", "Build 0.4.18: cleaner airdrop dump, marker/MapController fields.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
