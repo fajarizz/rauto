@@ -52,6 +52,11 @@ local CFG = {
     collectAirdrop = true,
     airdropDebug = false,
     freeBox = true,
+    exchangeAuto = false,
+    exchangeSpend = 2000,
+    exchangeProfit = 0.04,
+    exchangeStop = 0.05,
+    exchangeDip = 8,
     goldenOnly = false,
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
@@ -59,6 +64,7 @@ local CFG = {
     warpHeight = 10,
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
+    promptHoldMin = 3.0,
     waypointRadius = 12,
     arriveRadius = 5,
     stabilize = true,
@@ -158,6 +164,8 @@ local state = {
     airdropReachedAt = nil,
     boxBusy = false,
     boxNextCheckAt = 0,
+    exchangeBusy = false,
+    exchangeNextAt = 0,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -1465,6 +1473,7 @@ local function resolveRemotes()
         "Notification",
         "GetInitialState",
         "GachaAction",
+        "CityExchange",
     }
     local all = true
     for i = 1, #names do
@@ -1560,6 +1569,130 @@ local function checkFreeBox()
         end
         invokeAction("GarageMode", { Open = false, Drive = false })
         state.boxBusy = false
+    end)
+end
+
+-- Simple rate-limited exchange trader: dip-buy, take-profit, stop-loss.
+-- This is mechanical, not a guaranteed edge; default OFF.
+local function exchangeTick()
+    if not CFG.exchangeAuto or state.exchangeBusy or state.dead then
+        return
+    end
+    local now = os.clock()
+    if now < state.exchangeNextAt then
+        return
+    end
+    state.exchangeBusy = true
+    state.exchangeNextAt = now + 6
+    task.spawn(function()
+        if not R.CityExchange then
+            log("warn", "Exchange remote missing")
+            state.exchangeBusy = false
+            return
+        end
+        local ok, snap = pcall(function()
+            return R.CityExchange:InvokeServer("Snapshot")
+        end)
+        if not ok or type(snap) ~= "table" or not snap.Ok then
+            local reason = type(snap) == "table" and snap.Reason or snap
+            if reason ~= "Wait" then
+                log("info", "Exchange snapshot: " .. tostring(reason))
+            end
+            state.exchangeBusy = false
+            return
+        end
+        local st = snap.State or {}
+        local stocks = st.Stocks or {}
+        local spread = tonumber(st.Spread) or 0.015
+        local action
+
+        -- Exit first: take profit after the sell spread, or stop out.
+        for _, stock in pairs(stocks) do
+            if type(stock) == "table" then
+                local qty = tonumber(stock.Quantity) or 0
+                local avg = tonumber(stock.AverageCost) or 0
+                local price = tonumber(stock.Price) or 0
+                if qty > 0 and avg > 0 and price > 0 then
+                    local netSell = price * (1 - spread)
+                    if netSell >= avg * (1 + CFG.exchangeProfit)
+                        or netSell <= avg * (1 - CFG.exchangeStop) then
+                        action = {
+                            side = "sell",
+                            symbol = stock.Symbol,
+                            quantity = math.floor(qty),
+                        }
+                        break
+                    end
+                end
+            end
+        end
+
+        -- Otherwise buy the biggest dip with a small fixed spend.
+        if not action then
+            local best, bestChange
+            local balance = tonumber(st.Balance) or 0
+            for _, stock in pairs(stocks) do
+                if type(stock) == "table" and (tonumber(stock.Quantity) or 0) <= 0 then
+                    local change = tonumber(stock.Change) or 0
+                    local price = tonumber(stock.Price) or 0
+                    if change <= -CFG.exchangeDip and price > 0 and price <= balance then
+                        if not bestChange or change < bestChange then
+                            best, bestChange = stock, change
+                        end
+                    end
+                end
+            end
+            if best then
+                local price = tonumber(best.Price) or 0
+                local qty = math.floor((CFG.exchangeSpend or 2000) / price)
+                qty = math.min(qty, math.floor((tonumber(st.Balance) or 0) / price))
+                if qty > 0 then
+                    action = {
+                        side = "buy",
+                        symbol = best.Symbol,
+                        quantity = qty,
+                    }
+                end
+            end
+        end
+
+        if not action then
+            state.exchangeBusy = false
+            return
+        end
+        if CFG.dryRun then
+            log("action", string.format("[dry] Exchange %s %s x%d", action.side,
+                tostring(action.symbol), action.quantity))
+            state.exchangeBusy = false
+            return
+        end
+
+        log("action", string.format("Exchange %s %s x%d", action.side,
+            tostring(action.symbol), action.quantity))
+        local qok, qres = pcall(function()
+            return R.CityExchange:InvokeServer("Quote", {
+                Side = action.side,
+                Symbol = action.symbol,
+                Quantity = action.quantity,
+            })
+        end)
+        if not qok or type(qres) ~= "table" or not qres.Ok
+            or type(qres.Quote) ~= "table" then
+            log("warn", "Exchange quote: " .. summarizeResult(qres))
+            state.exchangeBusy = false
+            return
+        end
+        local tok, tres = pcall(function()
+            return R.CityExchange:InvokeServer("Trade", { QuoteId = qres.Quote.Id })
+        end)
+        if tok and type(tres) == "table" and tres.Ok then
+            local ns = tres.State or {}
+            log("reward", string.format("Exchange trade OK  balance=%s  P/L=%s",
+                tostring(ns.Balance), tostring(ns.DailyPL)))
+        else
+            log("warn", "Exchange trade: " .. summarizeResult(tres))
+        end
+        state.exchangeBusy = false
     end)
 end
 
@@ -3209,7 +3342,7 @@ local function holdPrompt(prompt)
     -- TAKE ORDER / handover prompts can have a real HoldDuration. The old
     -- fixed 0.2s release never filled the ring, so the prompt never fired.
     -- Keep a minimum hold too: some prompts report 0 but still animate.
-    local hold = math.max(tonumber(prompt.HoldDuration) or 0, 1.2)
+    local hold = math.max(tonumber(prompt.HoldDuration) or 0, CFG.promptHoldMin or 1.2)
     pcall(function()
         -- Prompts default to camera line-of-sight; the camera can be behind
         -- the player at a counter, so disable it locally before holding.
@@ -4030,6 +4163,10 @@ on(RunService.Heartbeat, function(dt)
         return
     end
 
+    if CFG.exchangeAuto then
+        exchangeTick()
+    end
+
     if CFG.freeBox and not state.order and not state.airdropBusy
         and not state.airdropPending and not state.pulling
         and (state.jobState == "Idle" or state.jobState == "None"
@@ -4672,10 +4809,18 @@ _G.RojekAuto = {
     QuoteExchange = quoteExchange,
     TradeExchange = tradeExchange,
     QuoteTrade = quoteTrade,
+    ExchangeAuto = function(v)
+        CFG.exchangeAuto = v and true or false
+        log("info", "Exchange auto " .. (CFG.exchangeAuto and "ON" or "OFF"))
+        if not CFG.exchangeAuto then
+            state.exchangeBusy = false
+        end
+        return CFG.exchangeAuto
+    end,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.26: airdrop logs off by default; QuoteTrade test helper.")
+log("info", "Build 0.4.28: longer handover hold, opt-in exchange trader.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
