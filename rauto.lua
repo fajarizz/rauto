@@ -55,6 +55,7 @@ local CFG = {
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
     speed = 55,
+    warpHeight = 10,
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
     waypointRadius = 12,
@@ -109,6 +110,7 @@ local state = {
     warpGroundAt = 0,
     warpGroundY = nil,
     warpGroundOffset = 3,
+    warpLastCF = nil,
     arrivePos = nil,
     initialLoaded = false,
     pulling = false,
@@ -1770,9 +1772,7 @@ local function beginWarpFreeze(rig)
     state.warpCollide = {}
     state.warpGroundAt = 0
     state.warpGroundY = nil
-    local rootPos = rig.root.Position
-    local g = groundYAt(rootPos.X, rootPos.Z, rootPos.Y - 3)
-    state.warpGroundOffset = g and math.clamp(rootPos.Y - g, 1, 6) or 3
+    state.warpGroundOffset = CFG.warpHeight or 10
     local rootCF = rig.root.CFrame
     for _, p in ipairs(rig.char:GetDescendants()) do
         if p:IsA("BasePart") then
@@ -1805,10 +1805,24 @@ local function applyWarpPose(rig, rootCF, hintY)
         local y = gy + (state.warpGroundOffset or 3)
         rootCF = CFrame.new(rootCF.X, y, rootCF.Z) * (rootCF - rootCF.Position)
     end
+    state.warpLastCF = rootCF
     for p, offset in pairs(state.warpPose) do
         if p.Parent then
             pcall(function()
                 p.CFrame = rootCF * offset
+            end)
+        end
+    end
+end
+
+local function reapplyWarpPose()
+    if not state.warpPose or not state.warpLastCF then
+        return
+    end
+    for p, offset in pairs(state.warpPose) do
+        if p.Parent then
+            pcall(function()
+                p.CFrame = state.warpLastCF * offset
             end)
         end
     end
@@ -1828,6 +1842,7 @@ local function endWarpFreeze(rig)
     state.warpCollide = nil
     state.warpGroundY = nil
     state.warpGroundAt = 0
+    state.warpLastCF = nil
     if rig and rig.hum then
         pcall(function()
             rig.hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
@@ -2037,7 +2052,12 @@ local function safeArrivePos(target, fromPos)
         return false
     end
 
-    local base = Vector3.new(target.X, fromPos.Y, target.Z)
+    local baseY = fromPos.Y
+    local gy = groundYAt(target.X, target.Z, target.Y)
+    if gy then
+        baseY = gy + 3
+    end
+    local base = Vector3.new(target.X, baseY, target.Z)
     for i = 0, 4 do
         local p = base
         if i > 0 and approach.Magnitude > 0.01 then
@@ -3886,6 +3906,12 @@ on(RunService.Heartbeat, function(dt)
     end
     state.seated = rig.seated
 
+    -- Keep the ragdoll pose pinned every frame; teleport hops are 0.35s apart
+    -- and physics would otherwise flop the limbs between hops.
+    if state.flyActive then
+        reapplyWarpPose()
+    end
+
     -- Collect a queued bonus package only between orders. The order is
     -- cleared on reward; then we leave the normal route and warp to it.
     if state.airdropPending and not state.airdropBusy and not state.order then
@@ -4205,6 +4231,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.11: ground-snap warp, ragdoll freeze, free Daily box.")
+log("info", "Build 0.4.13: hover warp + per-frame ragdoll freeze.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
