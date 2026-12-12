@@ -35,8 +35,9 @@ Left side:
 
 Right side:
 
-- Toggles: Master, Dry Run, Auto Online, Auto Accept, Auto Mount, Auto Dialogue, Auto Drive, Auto Shop, Debug Drive.
-- Driver mode cycler: `Auto`, `Keyboard`, `Velocity`, `Seat`, `CFrame`, `Teleport`, `Fly`, `Humanoid`, `None`.
+- Toggles: Master, Dry Run, Auto Online, Auto Accept, Auto Mount, Auto Dialogue, Auto Drive, Auto Shop, Debug Drive, Golden Only.
+- Driver mode cycler: `Auto`, `Keyboard`, `Velocity`, `Seat`, `CFrame`, `Teleport`, `Fly`, `Humanoid`, `None`. Default is `Teleport`.
+- Golden Only (default OFF): accepts only `CurrentOrder.IsGolden = true`; non-golden offers are declined so they don't block the next one.
 - Cruise speed, reply delay, accept delay steppers.
 - Diagnostics box (live): seat, active mode, anchored, network owner, waypoint progress, shop phase, drive reason.
 

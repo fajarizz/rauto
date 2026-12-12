@@ -49,8 +49,9 @@ local CFG = {
     autoDialogue = true,
     autoDrive = true,
     autoShop = true,
+    goldenOnly = false,
     debug = true,
-    driverMode = "Fly",       -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
+    driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
     speed = 55,
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
@@ -287,6 +288,16 @@ local function classifyOrder(order)
         svc = "Rojek"
     end
     return svc, twoLeg
+end
+
+local function isGoldenOrder(order)
+    if type(order) ~= "table" then
+        return false
+    end
+    if order.IsGolden == true then
+        return true
+    end
+    return tostring(order.TraitId or ""):lower() == "golden"
 end
 
 local function describeLeg(route)
@@ -963,6 +974,15 @@ local function onAccept(v)
     end
 end
 
+local function onGoldenOnly(v)
+    CFG.goldenOnly = v
+    log("info", "Golden orders only " .. (v and "enabled" or "disabled"))
+    if CFG.enabled and state.jobState == "OfferPending" and state.order and scheduleAccept then
+        state.lastAcceptOrderId = nil
+        scheduleAccept(state.order)
+    end
+end
+
 local function onMount(v)
     CFG.autoMount = v
 end
@@ -1004,6 +1024,7 @@ makeToggle(6, "Auto Dialogue", CFG.autoDialogue, onDialogue)
 makeToggle(7, "Auto Drive", CFG.autoDrive, onDrive)
 makeToggle(8, "Auto Shop", CFG.autoShop, onShop)
 makeToggle(9, "Debug Drive", CFG.debug, onDebug)
+makeToggle(10, "Golden Only", CFG.goldenOnly, onGoldenOnly)
 
 -- driver mode cycler
 local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Teleport", "Fly", "Humanoid", "None" }
@@ -2131,6 +2152,19 @@ function scheduleAccept(order)
     if state.lastAcceptOrderId == id then
         return
     end
+    if CFG.goldenOnly and not isGoldenOrder(order) then
+        state.lastAcceptOrderId = id
+        log("info", "Offer " .. id .. " is not golden - declining")
+        task.delay(0.5, function()
+            if not CFG.enabled or state.jobState ~= "OfferPending" then
+                return
+            end
+            if state.order and tostring(state.order.OrderId) == id then
+                invokeAction("DeclineOffer", { OrderId = id })
+            end
+        end)
+        return
+    end
     state.lastAcceptOrderId = id
     local started = os.clock()
 
@@ -2143,6 +2177,11 @@ function scheduleAccept(order)
             return
         end
         if state.order and tostring(state.order.OrderId) ~= id then
+            return
+        end
+        if CFG.goldenOnly and not isGoldenOrder(order) then
+            log("info", "Offer " .. id .. " is not golden - declining")
+            invokeAction("DeclineOffer", { OrderId = id })
             return
         end
         if CFG.autoMount and not state.seated and (os.clock() - started) < 3 then
