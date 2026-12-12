@@ -120,6 +120,7 @@ local state = {
     shopPhase = nil,          -- Dismounting | Walking | Talking | nil
     shopStartedAt = 0,
     shopNpc = nil,
+    shopTargetPos = nil,
     shopNpcScanAt = 0,
     shopPath = nil,
     shopPathIndex = 1,
@@ -1903,6 +1904,7 @@ function setRoute(route)
         state.shopFinishAt = nil
         state.shopPath = nil
         state.shopNpc = nil
+        state.shopTargetPos = nil
         state.nextMountAt = 0
         state.spawnAttempts = 0
         log("action", "Next leg ready - remounting")
@@ -2110,6 +2112,7 @@ local function clearJob(reason)
     state.shopFinishAt = nil
     state.shopPath = nil
     state.shopNpc = nil
+    state.shopTargetPos = nil
     state.autoPick = nil
     state.autoCandidate = nil
     exitFly()
@@ -2208,6 +2211,7 @@ function applyState(snapshot)
             state.shopFinishAt = nil
             state.shopPath = nil
             state.shopNpc = nil
+            state.shopTargetPos = nil
             exitFly()
             log("info", string.format(
                 "Order %s  %s%s",
@@ -2222,6 +2226,27 @@ function applyState(snapshot)
 
     if type(snapshot.ActiveRoute) == "table" and not idle then
         setRoute(snapshot.ActiveRoute)
+    end
+
+    -- The game marks the merchant order ready with PickupProcessing/AtPickup
+    -- and points at the green TakePosition. Walk there instead of waiting at
+    -- the cashier/NPC forever.
+    if state.shopPhase and type(state.order) == "table"
+        and (state.jobState == "PickupProcessing" or state.jobState == "AtPickup") then
+        local take = state.order.TakePosition
+        if typeof(take) == "Vector3" then
+            state.shopTargetPos = take
+            local rig = getRig()
+            if rig and flatDist(rig.root.Position, take) > 6 then
+                state.shopPhase = "Walking"
+                state.shopPath = nil
+                state.shopNpc = nil
+                state.shopPathAt = 0
+                state.shopNpcScanAt = 0
+                state.shopLastMove = nil
+                log("action", "Order ready - moving to TakePosition")
+            end
+        end
     end
 
     if state.jobState == "OfferPending" and type(state.order) == "table" then
@@ -2584,6 +2609,10 @@ local function beginShopSequence(rig)
     state.shopPhase = "Dismounting"
     state.shopStartedAt = os.clock()
     state.shopNpc = nil
+    state.shopTargetPos = nil
+    if state.order and typeof(state.order.TakePosition) == "Vector3" then
+        state.shopTargetPos = state.order.TakePosition
+    end
     state.shopPath = nil
     state.shopWarned = false
     state.shopRetryAt = 0
@@ -2716,6 +2745,7 @@ function updateShop(rig)
         state.shopFinishAt = nil
         state.shopPath = nil
         state.shopNpc = nil
+        state.shopTargetPos = nil
         state.nextMountAt = 0
         state.spawnAttempts = 0
         log("action", "Shop pickup complete - remounting")
@@ -2733,7 +2763,7 @@ function updateShop(rig)
             state.shopTalkAt = now
         end
         local npc = state.shopNpc
-        local npcPos = npc and instancePos(npc)
+        local npcPos = state.shopTargetPos or (npc and instancePos(npc))
         if npcPos then
             local d = (rig.root.Position - npcPos).Magnitude
             if d > 3.5 then
@@ -2742,13 +2772,15 @@ function updateShop(rig)
         end
         -- Only trigger a handover prompt. The cashier also exposes a shop/buy
         -- prompt; holding that opens the grocery UI instead of the order.
-        if npc and now >= state.shopPromptAt then
+        if now >= state.shopPromptAt then
             state.shopPromptAt = now + 1.5
-            triggerHandoverPrompt(npc)
+            if not triggerNearbyHandoverPrompt(rig) and npc then
+                triggerHandoverPrompt(npc)
+            end
         end
         if now - state.shopTalkAt > 12 and not state.shopWarned then
             state.shopWarned = true
-            log("warn", "No cashier dialogue after 12s - check the NPC position")
+            log("warn", "No handover dialogue after 12s - waiting for the order")
         end
         return
     end
@@ -2767,7 +2799,7 @@ function updateShop(rig)
         return
     end
 
-    if now >= state.shopNpcScanAt then
+    if not state.shopTargetPos and now >= state.shopNpcScanAt then
         state.shopNpcScanAt = now + 3
         local npc = findShopNpc()
         if npc then
@@ -2781,10 +2813,10 @@ function updateShop(rig)
     end
 
     local npc = state.shopNpc
-    if not npc or not npc.Parent then
+    if not state.shopTargetPos and (not npc or not npc.Parent) then
         return
     end
-    local npcPos = instancePos(npc)
+    local npcPos = state.shopTargetPos or instancePos(npc)
     if not npcPos then
         return
     end
@@ -2797,7 +2829,9 @@ function updateShop(rig)
         pcall(function()
             rig.hum:MoveTo(rig.root.Position)
         end)
-        log("action", "At cashier - waiting for handover dialogue")
+        log("action", state.shopTargetPos
+            and "At pickup point - waiting for handover dialogue"
+            or "At cashier - waiting for handover dialogue")
         return
     end
 
@@ -3280,7 +3314,10 @@ on(RunService.Heartbeat, function(dt)
 
     -- Pickups without a shop counter (Rosend sender house, Rojek passenger)
     -- just need the nearby handover/greet prompt. Do not pathfind away.
-    if state.arrived and (state.jobState == "ToPickup" or state.jobState == "ToDropoff") then
+    if state.arrived and (state.jobState == "ToPickup"
+        or state.jobState == "ToDropoff"
+        or state.jobState == "PickupProcessing"
+        or state.jobState == "AtPickup") then
         local now = os.clock()
         if now >= state.pickupPromptAt then
             state.pickupPromptAt = now + 2
