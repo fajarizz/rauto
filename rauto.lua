@@ -1299,8 +1299,14 @@ end
 state.buildStockView(logCard)
 
 state.refreshStockView = function(force)
+    local now = os.clock()
     if state.stockRefreshBusy then
-        if os.clock() - (state.stockRefreshStartedAt or 0) > 10 then
+        local age = now - (state.stockRefreshStartedAt or 0)
+        if (force and age > 2) or age > 10 then
+            if state.stockRefreshThread then
+                pcall(task.cancel, state.stockRefreshThread)
+                state.stockRefreshThread = nil
+            end
             state.stockRefreshBusy = false
             if state.stockStatus then
                 state.stockStatus.Text = "Snapshot timeout - retrying"
@@ -1309,7 +1315,6 @@ state.refreshStockView = function(force)
             return
         end
     end
-    local now = os.clock()
     if not force and state.leftTab ~= "stock" then
         return
     end
@@ -1320,9 +1325,15 @@ state.refreshStockView = function(force)
     state.stockNextRefreshAt = now + 5
     state.stockRefreshBusy = true
     state.stockRefreshStartedAt = now
-    task.spawn(function()
+    local token = (state.stockRefreshToken or 0) + 1
+    state.stockRefreshToken = token
+    local thread = coroutine.create(function()
         if not R.CityExchange then
+            if state.stockRefreshToken ~= token then
+                return
+            end
             state.stockRefreshBusy = false
+            state.stockRefreshThread = nil
             if state.stockStatus then
                 state.stockStatus.Text = "Exchange remote missing"
             end
@@ -1331,7 +1342,11 @@ state.refreshStockView = function(force)
         local ok, snap = pcall(function()
             return R.CityExchange:InvokeServer("Snapshot", nil)
         end)
+        if state.stockRefreshToken ~= token then
+            return
+        end
         state.stockRefreshBusy = false
+        state.stockRefreshThread = nil
         if not ok or type(snap) ~= "table" or not snap.Ok then
             local reason = type(snap) == "table" and snap.Reason or snap
             state.stockWaiting = reason == "Wait"
@@ -1377,6 +1392,8 @@ state.refreshStockView = function(force)
             state.renderStockView(snap)
         end
     end)
+    state.stockRefreshThread = thread
+    task.spawn(thread)
 end
 
 state.openLimitPopup = function(symbol)
@@ -2760,6 +2777,10 @@ function exchangeStatus()
     local stocks = st.Stocks or {}
     local spread = tonumber(st.Spread) or 0.015
     local profit = tonumber(CFG.exchangeProfit) or 0.04
+    state.stockWaiting = false
+    if state.renderStockView then
+        state.renderStockView(snap)
+    end
     local stop = tonumber(CFG.exchangeStop) or 0.05
     log("info", string.format(
         "Exchange status: trading=%s deposit=%s pending=%s next=%.1fs spread=%.2f%%",
@@ -6026,6 +6047,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.40: stock tab live data + NextUpdate scheduling.")
+log("info", "Build 0.4.41: cancel hung stock Snapshot and retry; trade renders stock.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
