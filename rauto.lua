@@ -1335,6 +1335,11 @@ state.refreshStockView = function(force)
         if not ok or type(snap) ~= "table" or not snap.Ok then
             local reason = type(snap) == "table" and snap.Reason or snap
             state.stockWaiting = reason == "Wait"
+            if type(snap) == "table" and type(snap.State) == "table"
+                and type(snap.State.Stocks) == "table"
+                and state.renderStockView then
+                state.renderStockView(snap)
+            end
             local wait = state.stockWaiting and state.nextExchangeWait
                 and state.nextExchangeWait(snap) or nil
             state.stockNextRefreshAt = os.clock() + (wait or 2)
