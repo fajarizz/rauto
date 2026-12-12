@@ -4,7 +4,7 @@ Single-file executor script with a wide in-game panel for the Rojek client captu
 
 ## What changed in v0.3
 
-- **Fly driver for mobile**: the game's bike is anchored and only unanchors on real input, so keyboard simulation does nothing on a phone. Fly dismounts and moves the **character** along the server waypoints at up to 45 studs/s via `CFrame`; the local character is client-owned, so it actually moves. The bike stays behind.
+- **Fly / Teleport driver for mobile**: the game's bike is anchored and only unanchors on real input, so keyboard simulation does nothing on a phone. Fly dismounts and moves the **character** along the server waypoints via `CFrame`; Teleport snaps it waypoint-to-waypoint in capped hops. The local character is client-owned, so both actually move. The bike stays behind.
 - **Inspection helpers**: `_G.RojekAuto.InspectControllers()` dumps the client controller module keys (`VehicleInputController`, `AutoDriveController`, …), and `_G.RojekAuto.DumpPhone()` lists visible phone buttons. Useful for finding a native mobile drive API or the Online button.
 
 ## What changed in v0.2
@@ -12,7 +12,7 @@ Single-file executor script with a wide in-game panel for the Rojek client captu
 - **Wide horizontal panel** (800×450, auto-scaled): status + log on the left, all controls on the right. No more tall scrolling column.
 - **Copy logs** button, plus `online` and `clear` in the log header. Falls back to a selectable popup if the executor has no clipboard API.
 - **Merchant pickup flow**: on Rofood/Rosend/Romart the first leg is the shop. The script stops, invokes `DismountMotor`, walks to the cashier (PathfindingService + `ShopStaff`/customer model lookup), auto-answers the handover dialogue (`take`), then remounts and follows the customer leg.
-- **Auto driver selection**: `Keyboard → Seat → Velocity → CFrame → Fly` (Keyboard first on PC, Fly last on mobile), locked onto whichever actually moves. The probe log explains why.
+- **Auto driver selection**: `Keyboard → Seat → Velocity → CFrame → Teleport → Fly` (Keyboard first on PC, character warps last on mobile), locked onto whichever actually moves. The probe log explains why.
 - **Verified Auto Online**: retries against `StateSync.Availability`, backs off, gives up after 6 attempts, and the `online` log button forces a fresh try. After two failed attempts it opens the phone as a fallback.
 - **Drive diagnostics** box (seat, mode, anchored, owner, wp, speed, shop phase) and a `Debug Drive` toggle.
 
@@ -35,7 +35,7 @@ Left side:
 Right side:
 
 - Toggles: Master, Dry Run, Auto Online, Auto Accept, Auto Mount, Auto Dialogue, Auto Drive, Auto Shop, Debug Drive.
-- Driver mode cycler: `Auto`, `Keyboard`, `Velocity`, `Seat`, `CFrame`, `Fly`, `Humanoid`, `None`.
+- Driver mode cycler: `Auto`, `Keyboard`, `Velocity`, `Seat`, `CFrame`, `Teleport`, `Fly`, `Humanoid`, `None`.
 - Cruise speed, reply delay, accept delay steppers.
 - Diagnostics box (live): seat, active mode, anchored, network owner, waypoint progress, shop phase, drive reason.
 
@@ -45,8 +45,9 @@ RightShift hides/shows the panel. X destroys the script and disconnects it.
 
 The real-game probe from testing showed `root=Chassis anchored=true owner=unknown`: the bike is anchored by the game until it receives actual drive input, so Seat, Velocity and even local CFrame writes all get reverted. On mobile there is no keyboard to fake, so v0.3 handles it in layers:
 
-- **Auto** tries seat throttle/steer, direct velocity, per-frame bike CFrame, and finally **Fly** (character movement). It logs each switch and locks the first mode that actually moves.
+- **Auto** tries seat throttle/steer, direct velocity, per-frame bike CFrame, waypoint teleport and finally **Fly** (character movement). It logs each switch and locks the first mode that actually moves.
 - **Fly** dismounts the character and moves it along the route at up to 45 studs/s via `CFrame`, roughly ground level. This works on mobile because the local character is client-owned; the anchored bike is irrelevant to it. **The bike stays behind.**
+- **Teleport** also works on foot, but instead of a continuous glide it snaps to the server waypoints in hops of up to 60 studs every 0.35 s. It follows the road polyline, so it does not steer the bike into buildings or stall against one. **The bike stays behind.**
 - The **Drive probe** line logs the seat name, assembly root, `Anchored`, network owner, and mode.
 - `Drive[...]` debug lines (every 2 s) show waypoint, distance, velocity, seat and anchored state.
 - If you still see `seat=no`, the problem is mounting, not driving. The log warns when no owned/new `VehicleSeat` appears after two `SpawnMotor` attempts.
@@ -98,7 +99,7 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 ## Recommended test
 
 1. Run with **Dry Run ON**, Master ON, watch the probe/diagnostics.
-2. Take an offer manually. Confirm the log reads `Route -> ...`; on mobile Auto should reach `Auto drive: trying Fly` and then `Auto drive locked: Fly` (or switch the mode cycler to **Fly** directly to skip the trials).
+2. Take an offer manually. Confirm the log reads `Route -> ...`; on mobile Auto should reach `Auto drive: trying Teleport` / `Fly` and lock it (or switch the mode cycler to **Teleport** directly to skip the trials).
 3. If it moves, you can leave Dry Run OFF for a real run. `SetOnline`, `AcceptOffer`, `Dialogue:Choose`, `SpawnMotor`, `DismountMotor` then fire for real.
 4. For the first live delivery, keep Debug Drive ON and watch the merchant dismount/walk/remount sequence. With Fly the bike stays behind, so remount is intentionally skipped.
 
@@ -108,6 +109,7 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 |---|---|
 | Mount fail | Check log for seat detection; add the real owner attribute to `OWNER_ATTRS` |
 | Bike moves oddly on CFrame | Use `Velocity`/`Seat`, or keep `Auto` and inspect which mode locked |
+| Smashing into buildings / stopping mid-route | Switch Driver mode to `Teleport` (or `Fly`) |
 | Stops short of trigger | Lower `CFG.arriveRadius` (default 8) |
 | Cashier not found | Check the NPC's actual parent/name; adjust `findShopNpc` |
 | No online | Press `online`; inspect the `SetOnline ->` response in the log |
@@ -116,14 +118,14 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 ## Caveats
 
 - No route is computed locally; the script only follows server waypoints.
-- `Fly` moves your character, not the bike. For Rojek pickups the customer may still board based on player proximity, but if the game requires the actual bike at the customer, Fly can break that leg. Deliveries (Rofood/Rosend/Romart) are the best fit because the merchant leg already happens on foot.
-- `Fly`/`CFrame` bypass collisions and are the riskiest movement layers. Keep the speed reasonable (45 cap) and test one order at a time.
+- `Fly`/`Teleport` move your character, not the bike. For Rojek pickups the customer may still board based on player proximity, but if the game requires the actual bike at the customer, these modes can break that leg. Deliveries (Rofood/Rosend/Romart) are the best fit because the merchant leg already happens on foot.
+- `Fly`/`Teleport`/`CFrame` bypass collisions and are the riskiest movement layers. Keep the speed reasonable (45 cap for Fly; 60-stud hops for Teleport) and test one order at a time.
 - `CFrame`/velocity overrides, flying, and forced seating may violate the game's rules or server validation.
 - The dismount/remount shop flow is inferred from your description plus the captured cashier dialogue; the NPC names/ranges may need small adjustments.
 
 ## Hosting / loading remotely (fixes the executor paste limit)
 
-The script is ~82 KB; some executor editors cap a single pasted script. Keep `rauto.lua` online and paste only `RojekAutoLoader.lua`, which downloads and `loadstring`s it.
+The script is ~91 KB; some executor editors cap a single pasted script. Keep `rauto.lua` online and paste only `RojekAutoLoader.lua`, which downloads and `loadstring`s it.
 
 ### Option A — public GitHub repo (recommended)
 
@@ -134,13 +136,11 @@ The script is ~82 KB; some executor editors cap a single pasted script. Keep `ra
    https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua
    ```
    Use `master` instead of `main` if that is your default branch.
-4. Edit the top of `RojekAutoLoader.lua`:
+4. `RojekAutoLoader.lua` is a one-line downloader; change the owner/repo in the URL if yours differs:
    ```lua
-   local REPO = "yourname/rojek-autopilot"
-   local BRANCH = "main"
-   local FILE = "rauto.lua"
+   loadstring(game:HttpGet("https://raw.githack.com/yourname/rojek-autopilot/main/rauto.lua?v=" .. os.time()))()
    ```
-5. Paste **only the loader** into the executor. Re-running it fetches your newest commit (the loader appends `?v=os.time()` so GitHub's raw cache does not serve an old copy).
+5. Paste **only the loader** into the executor. The `?v=os.time()` query keeps it on the newest commit.
 
 ### Option B — secret Gist (unlisted, no repo needed)
 
@@ -163,18 +163,15 @@ This avoids HTTP entirely but is executor-specific.
 
 ### If GitHub raw is blocked
 
-Some ISPs/executors block or hang on `raw.githubusercontent.com`. The loader tries the
-CDNs **first** so a hanging raw request can never stop it:
+`raw.githubusercontent.com` can be blocked or hang on some mobile ISPs. Use the githack
+mirror, which serves the current `main` contents immediately:
 
-1. jsDelivr: `https://cdn.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
-2. Fastly jsDelivr: `https://fastly.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
-3. Gcore jsDelivr: `https://gcore.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
-4. GitHub raw: `https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua`
-5. raw.githack: `https://raw.githack.com/<user>/<repo>/main/rauto.lua`
+```lua
+loadstring(game:HttpGet("https://raw.githack.com/<user>/<repo>/main/rauto.lua?v=" .. os.time()))()
+```
 
-If every URL fails, the loader prints each failure and falls back to `readfile("rauto.lua")`
-when the executor supports a workspace. CDN copies can lag behind a commit; GitHub raw is
-the freshest.
+jsDelivr also works but caches `@main` for up to 12 hours, so a fresh push can look stale
+there until the cache expires or is purged.
 
 ### Private repos
 
@@ -187,7 +184,7 @@ Upload only `rauto.lua`, `RojekAutoLoader.lua`, and this README. The other `.lua
 ### Loader (minimal version)
 
 ```lua
-local url = "https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua?v=" .. os.time()
+local url = "https://raw.githack.com/<user>/<repo>/main/rauto.lua?v=" .. os.time()
 local ok, code = pcall(game.HttpGet, game, url)
 if not ok then warn("fetch failed: " .. tostring(code)) return end
 local fn, err = loadstring(code, "RojekAuto")

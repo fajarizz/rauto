@@ -50,7 +50,7 @@ local CFG = {
     autoDrive = true,
     autoShop = true,
     debug = true,
-    driverMode = "Auto",      -- Auto | Velocity | Seat | CFrame | Humanoid | None
+    driverMode = "Auto",      -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
     speed = 55,
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
@@ -99,6 +99,7 @@ local state = {
     lastKeyDriveAt = 0,
     flyActive = false,
     flyUnseatAt = nil,
+    teleportNextAt = 0,
     initialLoaded = false,
     pulling = false,
     full = nil,
@@ -991,7 +992,7 @@ makeToggle(8, "Auto Shop", CFG.autoShop, onShop)
 makeToggle(9, "Debug Drive", CFG.debug, onDebug)
 
 -- driver mode cycler
-local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Fly", "Humanoid", "None" }
+local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Teleport", "Fly", "Humanoid", "None" }
 local modeRow = make("TextButton", {
     LayoutOrder = 2,
     Size = UDim2.new(1, 0, 0, 28),
@@ -1577,6 +1578,7 @@ end
 
 function exitFly()
     state.flyUnseatAt = nil
+    state.teleportNextAt = 0
     if not state.flyActive then
         return
     end
@@ -1698,24 +1700,29 @@ local function cframeDrive(rig, dir, speed, dt)
     end)
 end
 
+-- Both on-foot warp modes need to get off the anchored bike first.
+local function warpDismount(rig)
+    releaseKeys()
+    if not state.flyUnseatAt then
+        state.flyUnseatAt = os.clock()
+    end
+    pcall(function()
+        rig.hum.Sit = false
+        rig.hum.Jump = true
+    end)
+    if not CFG.dryRun and os.clock() - state.flyUnseatAt > 1.2 then
+        state.flyUnseatAt = os.clock() + 2
+        task.spawn(function()
+            invokeAction("DismountMotor", {})
+        end)
+    end
+end
+
 -- Fly: moves the character itself, bypassing the anchored bike/controller.
 -- Works on mobile because the local character is client-owned. The bike stays behind.
 local function flyDrive(dt, rig, dir, dist)
     if rig.seated then
-        releaseKeys()
-        if not state.flyUnseatAt then
-            state.flyUnseatAt = os.clock()
-        end
-        pcall(function()
-            rig.hum.Sit = false
-            rig.hum.Jump = true
-        end)
-        if not CFG.dryRun and os.clock() - state.flyUnseatAt > 1.2 then
-            state.flyUnseatAt = os.clock() + 2
-            task.spawn(function()
-                invokeAction("DismountMotor", {})
-            end)
-        end
+        warpDismount(rig)
         return
     end
     if not state.flyActive then
@@ -1734,6 +1741,52 @@ local function flyDrive(dt, rig, dir, dist)
     local pos = rig.root.Position
     local newPos = pos + dir * step
     rig.root.CFrame = CFrame.lookAt(newPos, newPos + Vector3.new(dir.X, 0, dir.Z))
+    pcall(function()
+        rig.root.AssemblyLinearVelocity = Vector3.zero
+        rig.root.AssemblyAngularVelocity = Vector3.zero
+    end)
+end
+
+-- Teleport: snaps the character to the server waypoints instead of steering
+-- the bike through geometry. Hops are capped so the server can follow, and
+-- every hop stays on the road polyline, so it never clips a building.
+local TELEPORT_INTERVAL = 0.35
+local TELEPORT_MAX_HOP = 60
+
+local function teleportDrive(rig, target, dir)
+    if rig.seated then
+        warpDismount(rig)
+        return
+    end
+    if not state.flyActive then
+        state.flyActive = true
+        state.flyUnseatAt = nil
+        state.teleportNextAt = 0
+        log("action", "Teleport: warping to route waypoints (bike stays behind)")
+    end
+    pcall(function()
+        rig.hum.PlatformStand = true
+    end)
+    local now = os.clock()
+    if now < state.teleportNextAt then
+        return
+    end
+    state.teleportNextAt = now + TELEPORT_INTERVAL
+
+    local pos = rig.root.Position
+    local delta = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+    local d = delta.Magnitude
+    if d < 0.1 then
+        return
+    end
+    local moveDir = delta.Unit
+    local step = math.min(d, TELEPORT_MAX_HOP)
+    local newPos = pos + moveDir * step
+    local look = Vector3.new(dir.X, 0, dir.Z)
+    if look.Magnitude < 0.01 then
+        look = moveDir
+    end
+    rig.root.CFrame = CFrame.lookAt(newPos, newPos + look)
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
         rig.root.AssemblyAngularVelocity = Vector3.zero
@@ -2540,6 +2593,8 @@ local function autoCandidateStep(mode)
     elseif mode == "Velocity" then
         return "CFrame"
     elseif mode == "CFrame" then
+        return "Teleport"
+    elseif mode == "Teleport" then
         return "Fly"
     end
     return nil
@@ -2623,52 +2678,55 @@ function driveTick(dt, rig)
         end
     end
 
-    -- Auto driver selection: Seat -> Velocity -> CFrame, locked once moving.
+    -- Auto driver selection: Seat -> Velocity -> CFrame -> Teleport -> Fly,
+    -- locked once a mode actually moves.
     local mode = CFG.driverMode
     local autoSelecting = (CFG.driverMode == "Auto" and not state.autoPick)
     if mode == "Auto" then
-        if rig.seated then
-            if not state.autoPick then
-                if not state.autoCandidate then
-                    local preferred = "Seat"
-                    if UserInputService.KeyboardEnabled then
-                        preferred = "Keyboard"
-                    end
-                    state.autoCandidate = (rig.seat and rig.seat:IsA("VehicleSeat")) and preferred or "Velocity"
-                    state.autoCheckAt = now + 2
-                    state.autoSamplePos = rig.root.Position
-                    state.autoSampleWp = state.wpIndex
-                    log("info", "Auto drive: trying " .. state.autoCandidate)
-                elseif now >= state.autoCheckAt then
-                    local moved = state.autoSamplePos and flatDist(state.autoSamplePos, rig.root.Position) or 0
-                    local advanced = (state.wpIndex or 0) ~= (state.autoSampleWp or 0)
-                    if moved >= 2.5 or advanced then
-                        state.autoPick = state.autoCandidate
-                        log("action", "Auto drive locked: " .. state.autoPick)
-                    else
-                        local nextMode = autoCandidateStep(state.autoCandidate)
-                        if nextMode then
-                            log("warn", "Auto drive: no movement on " .. state.autoCandidate .. ", trying " .. nextMode)
-                            if state.autoCandidate == "Keyboard" then
-                                releaseKeys()
-                            end
-                            state.autoCandidate = nextMode
-                            state.autoCheckAt = now + 2
-                            state.autoSamplePos = rig.root.Position
-                            state.autoSampleWp = state.wpIndex
-                            state.stuckSince = nil
-                            state.reverseUntil = 0
-                            clearAlign()
-                        else
-                            state.autoPick = state.autoCandidate
-                            log("warn", "Auto drive: no mode confirmed for " .. tostring(state.autoCandidate))
+        if state.autoPick then
+            mode = state.autoPick
+        elseif not rig.seated and (state.autoCandidate == "Teleport" or state.autoCandidate == "Fly") then
+            -- These modes unseat first; keep using them instead of dropping
+            -- back to Humanoid as soon as the character leaves the bike.
+            mode = state.autoCandidate
+        elseif rig.seated then
+            if not state.autoCandidate then
+                local preferred = "Seat"
+                if UserInputService.KeyboardEnabled then
+                    preferred = "Keyboard"
+                end
+                state.autoCandidate = (rig.seat and rig.seat:IsA("VehicleSeat")) and preferred or "Velocity"
+                state.autoCheckAt = now + 2
+                state.autoSamplePos = rig.root.Position
+                state.autoSampleWp = state.wpIndex
+                log("info", "Auto drive: trying " .. state.autoCandidate)
+            elseif now >= state.autoCheckAt then
+                local moved = state.autoSamplePos and flatDist(state.autoSamplePos, rig.root.Position) or 0
+                local advanced = (state.wpIndex or 0) ~= (state.autoSampleWp or 0)
+                if moved >= 2.5 or advanced then
+                    state.autoPick = state.autoCandidate
+                    log("action", "Auto drive locked: " .. state.autoPick)
+                else
+                    local nextMode = autoCandidateStep(state.autoCandidate)
+                    if nextMode then
+                        log("warn", "Auto drive: no movement on " .. state.autoCandidate .. ", trying " .. nextMode)
+                        if state.autoCandidate == "Keyboard" then
+                            releaseKeys()
                         end
+                        state.autoCandidate = nextMode
+                        state.autoCheckAt = now + 2
+                        state.autoSamplePos = rig.root.Position
+                        state.autoSampleWp = state.wpIndex
+                        state.stuckSince = nil
+                        state.reverseUntil = 0
+                        clearAlign()
+                    else
+                        state.autoPick = state.autoCandidate
+                        log("warn", "Auto drive: no mode confirmed for " .. tostring(state.autoCandidate))
                     end
                 end
-                mode = state.autoCandidate
-            else
-                mode = state.autoPick
             end
+            mode = state.autoCandidate
         else
             mode = "Humanoid"
         end
@@ -2683,7 +2741,10 @@ function driveTick(dt, rig)
         return
     end
 
-    if mode == "Fly" then
+    if mode == "Teleport" then
+        state.driveReason = string.format("Teleport wp %d/%d d=%.0f", idx, #wps, d)
+        teleportDrive(rig, target, dir)
+    elseif mode == "Fly" then
         state.driveReason = string.format("Fly wp %d/%d d=%.0f", idx, #wps, d)
         flyDrive(dt, rig, dir, dist)
     elseif not rig.seated then
@@ -2925,10 +2986,10 @@ on(RunService.Heartbeat, function(dt)
         updateShop(rig)
     end
 
-    local flyWanted = (CFG.driverMode == "Fly")
-        or (state.autoPick == "Fly")
-        or (state.autoCandidate == "Fly")
-    if not rig.seated and CFG.autoMount and not state.shopPhase and not flyWanted then
+    local warpWanted = (CFG.driverMode == "Fly" or CFG.driverMode == "Teleport")
+        or (state.autoPick == "Fly" or state.autoPick == "Teleport")
+        or (state.autoCandidate == "Fly" or state.autoCandidate == "Teleport")
+    if not rig.seated and CFG.autoMount and not state.shopPhase and not warpWanted then
         mountAcc = mountAcc + dt
         if mountAcc >= 0.5 then
             mountAcc = 0
