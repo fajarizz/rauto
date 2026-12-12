@@ -89,6 +89,7 @@ local state = {
     mountWarned = false,
     lastAcceptOrderId = nil,
     acceptedOrderId = nil,
+    offerAt = 0,
     lastDialogueKey = nil,
     lastReward = nil,
     completed = 0,
@@ -1680,6 +1681,20 @@ local function restoreCamera()
     end)
 end
 
+local function facePosition(rig, pos)
+    if not rig or not rig.root or rig.seated then
+        return
+    end
+    local p = rig.root.Position
+    local target = Vector3.new(pos.X, p.Y, pos.Z)
+    if (target - p).Magnitude < 0.5 then
+        return
+    end
+    pcall(function()
+        rig.root.CFrame = CFrame.lookAt(p, target)
+    end)
+end
+
 local function closeDialogueUI()
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     local gui = pg and pg:FindFirstChild("RojekDialogue")
@@ -2509,6 +2524,9 @@ function applyState(snapshot)
     if type(snapshot.JobState) == "string" then
         state.jobState = snapshot.JobState
     end
+    if state.jobState == "OfferPending" and prevJob ~= "OfferPending" then
+        state.offerAt = os.clock()
+    end
     if type(snapshot.Availability) == "string" then
         if snapshot.Availability ~= state.availability then
             log("info", "Availability -> " .. tostring(snapshot.Availability))
@@ -2561,7 +2579,13 @@ function applyState(snapshot)
             ))
         end
     elseif idle then
-        clearJob("idle")
+        -- A stale initial snapshot can say Idle while an offer just arrived.
+        -- Keep the fresh offer for a few seconds instead of clearing it.
+        local fresh = prevJob == "OfferPending" and state.order
+            and os.clock() - (state.offerAt or 0) < 10
+        if not fresh then
+            clearJob("idle")
+        end
     end
 
     if type(snapshot.ActiveRoute) == "table" and not idle then
@@ -2891,9 +2915,7 @@ local function findAirdropWorldPos(area)
                 or nameFlat:find("carepackage", 1, true)
                 or nameFlat:find("bonusbox", 1, true) then
                 score = 5
-            elseif name:find("bonus", 1, true) or name:find("crate", 1, true)
-                or name:find("parcel", 1, true) or name:find("hadiah", 1, true)
-                or name:find("supply", 1, true) then
+            elseif name:find("bonus", 1, true) then
                 score = 3
             end
             if score > 0 then
@@ -3072,6 +3094,8 @@ local function beginShopSequence(rig)
     state.shopRetryAt = 0
     state.shopFinishAt = nil
     state.shopTalkAt = 0
+    state.lastPromptName = nil
+    state.promptHoldUntil = 0
     releaseKeys()
     -- A stray grocery/shop panel can block the handover; close it first.
     local gui = findRojekGui()
@@ -3117,6 +3141,11 @@ local function holdPrompt(prompt)
     -- fixed 0.2s release never filled the ring, so the prompt never fired.
     -- Keep a minimum hold too: some prompts report 0 but still animate.
     local hold = math.max(tonumber(prompt.HoldDuration) or 0, 1.2)
+    pcall(function()
+        -- Prompts default to camera line-of-sight; the camera can be behind
+        -- the player at a counter, so disable it locally before holding.
+        prompt.RequiresLineOfSight = false
+    end)
     if state.lastPromptName ~= tostring(prompt.ActionText) then
         state.lastPromptName = tostring(prompt.ActionText)
         log("action", string.format("Holding prompt %s (%.1fs)",
@@ -3327,6 +3356,11 @@ function updateShop(rig)
         end
         local npc = state.shopNpc
         local npcPos = state.shopTargetPos or (npc and instancePos(npc))
+        local facePos = (npc and instancePos(npc))
+            or (state.order and state.order.TakePosition) or npcPos
+        if facePos then
+            facePosition(rig, facePos)
+        end
         if npcPos then
             local d = (rig.root.Position - npcPos).Magnitude
             if d > 3.5 then
@@ -3395,6 +3429,7 @@ function updateShop(rig)
         log("action", state.shopTargetPos
             and "At pickup point - waiting for handover dialogue"
             or "At cashier - waiting for handover dialogue")
+        log("info", "Handover npc=" .. tostring(npc and npc:GetFullName() or "none"))
         return
     end
 
@@ -3891,7 +3926,9 @@ on(RunService.Heartbeat, function(dt)
     end
 
     if CFG.freeBox and not state.order and not state.airdropBusy
-        and not state.airdropPending then
+        and not state.airdropPending and not state.pulling
+        and (state.jobState == "Idle" or state.jobState == "None"
+            or state.jobState == "Completed") then
         checkFreeBox()
     end
 
@@ -3996,9 +4033,16 @@ on(RunService.Heartbeat, function(dt)
         local now = os.clock()
         if now >= state.pickupPromptAt and now >= state.pickupNotReadyUntil then
             state.pickupPromptAt = now + 2
+            local npc = findShopNpc()
+            local p = npc and instancePos(npc)
+            local facePos = state.routeTargetPos
+            if p and (p - rig.root.Position).Magnitude <= 40 then
+                facePos = p
+            end
+            if facePos then
+                facePosition(rig, facePos)
+            end
             if not triggerNearbyHandoverPrompt(rig) then
-                local npc = findShopNpc()
-                local p = npc and instancePos(npc)
                 if p and (p - rig.root.Position).Magnitude <= 20 then
                     triggerHandoverPrompt(npc)
                 end
@@ -4231,6 +4275,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.13: hover warp + per-frame ragdoll freeze.")
+log("info", "Build 0.4.14: LOS-off prompt hold, face NPC, offer guard, no crate airdrops.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
