@@ -1327,7 +1327,8 @@ state.refreshStockView = function(force)
         if not ok or type(snap) ~= "table" or not snap.Ok then
             local reason = type(snap) == "table" and snap.Reason or snap
             state.stockWaiting = reason == "Wait"
-            local wait = state.stockWaiting and state.nextExchangeWait(snap) or nil
+            local wait = state.stockWaiting and state.nextExchangeWait
+                and state.nextExchangeWait(snap) or nil
             state.stockNextRefreshAt = os.clock() + (wait or 2)
             if state.stockStatus then
                 state.stockStatus.Text = state.stockWaiting
@@ -1338,7 +1339,7 @@ state.refreshStockView = function(force)
             return
         end
         state.stockNextRefreshAt = os.clock()
-            + (state.nextExchangeWait(snap) or 4)
+            + ((state.nextExchangeWait and state.nextExchangeWait(snap)) or 4)
         if state.stockWaiting and state.stockStatus and not state.stockTradeBusy then
             state.stockStatus.Text = "Ready"
         end
@@ -2460,7 +2461,7 @@ local function exchangeTick()
                 state.exchangeNextAt = os.clock() + 2
             else
                 state.exchangeNextAt = os.clock()
-                    + (state.nextExchangeWait(snap) or 2)
+                    + ((state.nextExchangeWait and state.nextExchangeWait(snap)) or 2)
             end
             state.exchangeBusy = false
             return
@@ -2711,7 +2712,7 @@ function exchangeStatus()
     end)
     if not ok or type(snap) ~= "table" or not snap.Ok then
         local detail = summarizeResult(snap)
-        local wait = state.nextExchangeWait(snap)
+        local wait = state.nextExchangeWait and state.nextExchangeWait(snap)
         if wait then
             detail = detail .. string.format("  retry in %.1fs", wait)
         end
