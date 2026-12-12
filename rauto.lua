@@ -2608,7 +2608,8 @@ function applyState(snapshot)
                 state.shopPathAt = 0
                 state.shopNpcScanAt = 0
                 state.shopLastMove = nil
-                log("action", "Order ready - moving to TakePosition")
+                log("action", string.format("Order ready - moving to TakePosition d=%.0f",
+                    flatDist(rig.root.Position, take)))
             end
         end
     end
@@ -3088,6 +3089,8 @@ local function beginShopSequence(rig)
         -- TakePosition is often the cashier's side of the counter. Stand in
         -- front of it so the camera does not clip inside the counter.
         state.shopTargetPos = safeArrivePos(state.order.TakePosition, rig.root.Position)
+        log("action", string.format("TakePosition target d=%.0f",
+            flatDist(rig.root.Position, state.shopTargetPos)))
     end
     state.shopPath = nil
     state.shopWarned = false
@@ -3145,6 +3148,12 @@ local function holdPrompt(prompt)
         -- Prompts default to camera line-of-sight; the camera can be behind
         -- the player at a counter, so disable it locally before holding.
         prompt.RequiresLineOfSight = false
+        -- Also allow triggering from a little farther if the counter blocks
+        -- the exact stand point.
+        local maxDist = tonumber(prompt.MaxActivationDistance) or 10
+        if maxDist < 25 then
+            prompt.MaxActivationDistance = 25
+        end
     end)
     if state.lastPromptName ~= tostring(prompt.ActionText) then
         state.lastPromptName = tostring(prompt.ActionText)
@@ -3418,7 +3427,7 @@ function updateShop(rig)
         return
     end
     local d = (rig.root.Position - npcPos).Magnitude
-    if d <= 6 then
+    if d <= 10 then
         state.shopPhase = "Talking"
         state.shopTalkAt = now
         state.shopPromptAt = 0
@@ -4275,6 +4284,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.14: LOS-off prompt hold, face NPC, offer guard, no crate airdrops.")
+log("info", "Build 0.4.15: far prompt activate, shop walk logs, LOS-off hold.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
