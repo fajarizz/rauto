@@ -59,6 +59,7 @@ local CFG = {
     exchangeProfit = 0.04,
     exchangeStop = 0.05,
     exchangeDip = 8,
+    exchangeSmart = true,
     goldenOnly = false,
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
@@ -1577,6 +1578,35 @@ end
 
 -- Simple rate-limited exchange trader: dip-buy, take-profit, stop-loss.
 -- This is mechanical, not a guaranteed edge; default OFF.
+-- Candle helpers for the smart entry filter.
+local function candleCloses(group)
+    local out = {}
+    if type(group) ~= "table" then
+        return out
+    end
+    for _, c in ipairs(group) do
+        if type(c) == "table" then
+            local close = tonumber(c[4]) or tonumber(c[#c])
+            if close then
+                out[#out + 1] = close
+            end
+        end
+    end
+    return out
+end
+
+local function smaOfLast(closes, n)
+    local count = math.min(n or 5, #closes)
+    if count <= 0 then
+        return nil
+    end
+    local sum = 0
+    for i = #closes - count + 1, #closes do
+        sum = sum + closes[i]
+    end
+    return sum / count
+end
+
 local function exchangeTick()
     if not (CFG.exchangeAuto or CFG.exchangeAutoDeposit)
         or state.exchangeBusy or state.dead then
@@ -1681,17 +1711,42 @@ local function exchangeTick()
             end
         end
 
-        -- Otherwise buy the biggest dip with a small fixed spend.
+        -- Otherwise buy: long timeframe trend up + short timeframe dip.
         if not action then
-            local best, bestChange
+            local best, bestScore
             local balance = tonumber(st.Balance) or 0
             for _, stock in pairs(stocks) do
                 if type(stock) == "table" and (tonumber(stock.Quantity) or 0) <= 0 then
-                    local change = tonumber(stock.Change) or 0
                     local price = tonumber(stock.Price) or 0
-                    if change <= -CFG.exchangeDip and price > 0 and price <= balance then
-                        if not bestChange or change < bestChange then
-                            best, bestChange = stock, change
+                    if price > 0 and price <= balance then
+                        if CFG.exchangeSmart then
+                            local groups = stock.Candles
+                            if type(groups) == "table" and #groups >= 2 then
+                                local longCloses = candleCloses(groups[#groups])
+                                local shortCloses = candleCloses(groups[1])
+                                local longLast = longCloses[#longCloses]
+                                local shortLast = shortCloses[#shortCloses]
+                                local longSMA = smaOfLast(longCloses, 5)
+                                local shortSMA = smaOfLast(shortCloses, 5)
+                                if longLast and shortLast and longSMA and shortSMA then
+                                    local trendUp = longLast > longSMA
+                                    local dip = shortLast < shortSMA * 0.995
+                                    if trendUp and dip then
+                                        local score = (longLast / longSMA - 1)
+                                            + (shortSMA / shortLast - 1)
+                                        if not bestScore or score > bestScore then
+                                            best, bestScore = stock, score
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            local change = tonumber(stock.Change) or 0
+                            if change <= -CFG.exchangeDip then
+                                if not bestScore or change < bestScore then
+                                    best, bestScore = stock, change
+                                end
+                            end
                         end
                     end
                 end
@@ -1708,6 +1763,11 @@ local function exchangeTick()
                         symbol = best.Symbol,
                         quantity = qty,
                     }
+                    if CFG.exchangeSmart then
+                        log("info", string.format(
+                            "Exchange smart pick: %s (uptrend + short dip)",
+                            tostring(best.Symbol)))
+                    end
                 end
             end
         end
@@ -4883,6 +4943,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.30: all-in exchange buy (spend=0), auto-deposit golden.")
+log("info", "Build 0.4.31: smart candle trend+pullback exchange entries.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
