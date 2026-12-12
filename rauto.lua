@@ -6026,6 +6026,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.39: stock refresh follows server NextUpdate; Wait-lock fixed.")
+log("info", "Build 0.4.40: stock tab live data + NextUpdate scheduling.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
