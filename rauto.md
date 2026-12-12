@@ -73,8 +73,9 @@ Dry Run blocks **all** server action remotes: `SpawnMotor`, `AcceptOffer`, `SetO
 
 - `StateSync.Availability` is tracked; every change is logged.
 - If it is not `Online` while the automation is running (and not Dry Run), `SetOnline(true)` is retried with backoff (6 attempts).
-- The `online` button in the log header forces a retry. After two failed attempts the script opens the phone through the game's `ClientBridge` so you can press Online; if the remote stays ignored, the phone click is the reliable path for now.
-- `SetOnline` runs in its own thread so it never stalls driving.
+- **Each attempt now runs the phone sequence first**: `PlayerAction:RecordTutorialStep { EventKey = "OpenPhone" }`, then `{ EventKey = "OpenDriverApp" }`, then `SetOnline(true)`. The current build ignores `SetOnline` unless those tutorial steps are recorded.
+- The `online` button in the log header forces a retry. After two failed attempts the script opens the phone through the game's `ClientBridge` so you can press Online.
+- The whole sequence runs in its own thread so it never stalls driving.
 
 ## Inspection helpers (use these if Fly breaks the job flow)
 

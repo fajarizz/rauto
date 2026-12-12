@@ -93,6 +93,7 @@ local state = {
     nextOnlineAt = 0,
     onlineGaveUp = false,
     onlineSent = false,
+    onlineBusy = false,
     phoneOpened = false,
     dryHintShown = false,
     lastKeyDriveAt = 0,
@@ -1448,9 +1449,23 @@ function setOnline(onState)
         log("action", "[dry] PlayerAction:SetOnline " .. tostring(onState))
         return
     end
+    if state.onlineBusy then
+        return
+    end
+    state.onlineBusy = true
     state.onlineSent = true
     task.spawn(function()
+        -- SetOnline is gated behind the phone tutorial steps. The working
+        -- manual flow is: open phone -> open driver app -> SetOnline.
+        -- RecordTutorialStep mirrors those two taps on the server.
+        if onState then
+            invokeAction("RecordTutorialStep", { EventKey = "OpenPhone" })
+            task.wait(0.5)
+            invokeAction("RecordTutorialStep", { EventKey = "OpenDriverApp" })
+            task.wait(0.5)
+        end
         invokeAction("SetOnline", { Online = onState and true or false })
+        state.onlineBusy = false
     end)
 end
 
