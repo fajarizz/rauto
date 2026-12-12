@@ -4931,6 +4931,16 @@ _G.RojekAuto = {
     QuoteExchange = quoteExchange,
     TradeExchange = tradeExchange,
     QuoteTrade = quoteTrade,
+    DepositExchange = function(amount)
+        if amount ~= nil then
+            CFG.exchangeDepositRupiah = math.max(0, tonumber(amount) or 0)
+        end
+        CFG.exchangeAutoDeposit = true
+        state.depositPending = true
+        log("info", string.format(
+            "Exchange deposit queued: %s Rupiah",
+            CFG.exchangeDepositRupiah == 0 and "ALL" or tostring(CFG.exchangeDepositRupiah)))
+    end,
     ExchangeAuto = function(v)
         CFG.exchangeAuto = v and true or false
         log("info", "Exchange auto " .. (CFG.exchangeAuto and "ON" or "OFF"))
@@ -4943,6 +4953,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.31: smart candle trend+pullback exchange entries.")
+log("info", "Build 0.4.32: manual DepositExchange + all-in auto-deposit.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
