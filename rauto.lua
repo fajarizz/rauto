@@ -2263,6 +2263,44 @@ local function findNewSeat(baseline)
     return best
 end
 
+-- Best-effort bike follow. Only touches models the client is allowed to move
+-- (no anchored parts); anchored/server bikes are handled by SpawnMotor instead.
+local function warpBikeNear(rig)
+    local seat = state.mySeat
+    if not seat or not seat.Parent then
+        return false
+    end
+    local model = seat:FindFirstAncestorOfClass("Model")
+    if not model then
+        return false
+    end
+    for _, p in ipairs(model:GetDescendants()) do
+        if p:IsA("BasePart") and p.Anchored then
+            return false
+        end
+    end
+    local root = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+    if not root then
+        return false
+    end
+    local okOwner, owner = pcall(function()
+        return root:GetNetworkOwner()
+    end)
+    if not okOwner or owner ~= LocalPlayer then
+        return false
+    end
+    local pivot = model:GetPivot()
+    local pos = rig.root.Position
+    local target = CFrame.new(pos.X, pos.Y - 2.5, pos.Z) * (pivot - pivot.Position)
+    local ok = pcall(function()
+        model:PivotTo(target)
+    end)
+    if ok then
+        log("info", "Bike follow: warped bike to player")
+    end
+    return ok
+end
+
 function tryMount()
     local rig = getRig()
     if not rig or rig.seated then
@@ -2277,6 +2315,9 @@ function tryMount()
     state.nextMountAt = now + 6
 
     local seat = state.mySeat
+    if seat and seat.Parent and (seat.Position - rig.root.Position).Magnitude > 30 then
+        warpBikeNear(rig)
+    end
     if seat and seat.Parent and seat.Occupant == nil
         and (seat.Position - rig.root.Position).Magnitude <= 30 then
         if sitIn(seat, rig) then
