@@ -144,6 +144,7 @@ local state = {
     shopTargetPos = nil,
     shopTakenFor = nil,
     shopTakenAt = 0,
+    shopCloseTried = false,
     lastChoiceAt = 0,
     shopNpcScanAt = 0,
     shopPath = nil,
@@ -2871,6 +2872,7 @@ function applyState(snapshot)
             local rig = getRig()
             state.shopTargetPos = rig and safeArrivePos(take, rig.root.Position) or take
             state.shopPathGoal = nil
+            state.shopCloseTried = false
             if rig and flatDist(rig.root.Position, take) > 6 then
                 state.shopPhase = "Walking"
                 state.shopPath = nil
@@ -3420,6 +3422,7 @@ local function beginShopSequence(rig)
     state.promptHoldUntil = 0
     state.lastChoiceAt = 0
     state.shopTakenAt = 0
+    state.shopCloseTried = false
     releaseKeys()
     -- A stray grocery/shop panel can block the handover; close it first.
     local gui = findRojekGui()
@@ -3692,7 +3695,7 @@ function updateShop(rig)
             state.shopTalkAt = now
         end
         local npc = state.shopNpc
-        local npcPos = state.shopPathGoal or state.shopTargetPos or (npc and instancePos(npc))
+        local npcPos = state.shopTargetPos or state.shopPathGoal or (npc and instancePos(npc))
         local facePos = (npc and instancePos(npc))
             or (state.order and state.order.TakePosition) or npcPos
         if facePos then
@@ -3702,6 +3705,18 @@ function updateShop(rig)
             local d = (rig.root.Position - npcPos).Magnitude
             if d > 3.5 then
                 rig.hum:MoveTo(npcPos)
+            end
+            -- Pathfinding sometimes parks across the street. If the marker is
+            -- still >8 studs away after 2s, close the remaining gap and hold
+            -- the prompt from the actual TakePosition.
+            if d > 8 and now - state.shopTalkAt > 2 and not state.shopCloseTried then
+                state.shopCloseTried = true
+                local gy = groundYAt(npcPos.X, npcPos.Z, npcPos.Y)
+                local p = Vector3.new(npcPos.X, gy and gy + 3 or npcPos.Y, npcPos.Z)
+                pcall(function()
+                    rig.root.CFrame = CFrame.lookAt(p, p + rig.root.CFrame.LookVector)
+                end)
+                log("info", "Closed shop gap to pickup point")
             end
         end
         -- Only trigger a handover prompt. The cashier also exposes a shop/buy
@@ -4953,6 +4968,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.32: manual DepositExchange + all-in auto-deposit.")
+log("info", "Build 0.4.33: close the shop gap to TakePosition, then prompt.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
