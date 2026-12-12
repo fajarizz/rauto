@@ -138,6 +138,7 @@ local state = {
     airdropPos = nil,
     airdropArea = nil,
     airdropAnnouncedAt = 0,
+    airdropBaseline = nil,
     airdropStartAt = 0,
     airdropNextAt = 0,
     airdropReachedAt = nil,
@@ -2677,27 +2678,60 @@ local function findAirdropWorldPos(area)
     local best, bestScore, bestD = nil, -1, math.huge
     local shown = 0
     for _, inst in ipairs(workspace:GetDescendants()) do
-        if inst:IsA("Model") or inst:IsA("BasePart") then
+        local isModel = inst:IsA("Model")
+        local isPart = inst:IsA("BasePart")
+        local isBillboard = inst:IsA("BillboardGui")
+        local isBeam = inst:IsA("Beam")
+        if isModel or isPart or isBillboard or isBeam then
             local name = inst.Name:lower()
             local nameFlat = name:gsub("%s+", "")
             local score = 0
             if name:find("airdrop", 1, true) or nameFlat:find("airdrop", 1, true)
                 or nameFlat:find("bonuspackage", 1, true)
-                or nameFlat:find("paketbonus", 1, true) then
+                or nameFlat:find("paketbonus", 1, true)
+                or nameFlat:find("supplydrop", 1, true)
+                or nameFlat:find("carepackage", 1, true)
+                or nameFlat:find("bonusbox", 1, true) then
                 score = 5
-            elseif name:find("bonus", 1, true) then
+            elseif name:find("bonus", 1, true) or name:find("crate", 1, true)
+                or name:find("parcel", 1, true) or name:find("hadiah", 1, true)
+                or name:find("supply", 1, true) then
                 score = 3
             elseif areaFlat ~= "" and nameFlat:find(areaFlat, 1, true) then
                 score = 2
             end
             if score > 0 then
-                local p = instancePos(inst)
+                local p
+                if isBillboard then
+                    p = inst.Adornee and instancePos(inst.Adornee) or nil
+                elseif isBeam then
+                    local att = inst.Attachment1 or inst.Attachment0
+                    p = att and att.WorldPosition or nil
+                else
+                    p = instancePos(inst)
+                end
+                -- If this is the area/landmark model, prefer an airdrop/spawn
+                -- child over the area centre.
+                if score == 2 and isModel then
+                    for _, child in ipairs(inst:GetDescendants()) do
+                        local cn = child.Name:lower()
+                        if cn:find("airdrop", 1, true) or cn:find("bonus", 1, true)
+                            or cn:find("spawn", 1, true) then
+                            local cp = instancePos(child)
+                            if cp and cp.Magnitude > 1 then
+                                p = cp
+                                score = 4
+                                break
+                            end
+                        end
+                    end
+                end
                 if p and p.Magnitude > 1 then
                     local d = pos and (p - pos).Magnitude or 0
                     if score > bestScore or (score == bestScore and d < bestD) then
                         best, bestScore, bestD = p, score, d
                     end
-                    if shown < 8 then
+                    if shown < 10 then
                         shown = shown + 1
                         log("info", "Airdrop candidate: " .. inst:GetFullName() ..
                             " @ " .. tostring(p) .. " score=" .. score)
@@ -3598,6 +3632,31 @@ if R.Notification then
                 log("action", "Airdrop queued: " .. tostring(state.airdropPos) ..
                     (area and (" area=" .. area) or ""))
                 dumpAirdropInfo(payload)
+
+                -- The bonus model can spawn just after the toast. Diff the
+                -- workspace for 3s and log anything new.
+                state.airdropBaseline = {}
+                for _, inst in ipairs(workspace:GetDescendants()) do
+                    state.airdropBaseline[inst] = true
+                end
+                task.delay(3, function()
+                    if not state.airdropBaseline then
+                        return
+                    end
+                    local shown = 0
+                    for _, inst in ipairs(workspace:GetDescendants()) do
+                        if not state.airdropBaseline[inst]
+                            and (inst:IsA("Model") or inst:IsA("BasePart")
+                                or inst:IsA("BillboardGui") or inst:IsA("Beam")) then
+                            if shown < 20 then
+                                shown = shown + 1
+                                log("info", "Airdrop new world object: " .. inst:GetFullName() ..
+                                    " @ " .. tostring(instancePos(inst)))
+                            end
+                        end
+                    end
+                    state.airdropBaseline = nil
+                end)
             end
         end
     end)
@@ -3906,6 +3965,50 @@ local function dumpAirdrop()
         tostring(state.airdropPending), tostring(state.airdropBusy),
         tostring(state.airdropArea), tostring(state.airdropPos)))
     log("info", "Airdrop world scan: " .. tostring(findAirdropWorldPos(state.airdropArea)))
+    if type(state.full) == "table" then
+        for k, v in pairs(state.full) do
+            local key = tostring(k):lower()
+            if key:find("bonus") or key:find("world") or key:find("event")
+                or key:find("air") or key:find("drop") or key:find("package")
+                or key:find("map") or key:find("radar") or key:find("special")
+                or key:find("spawn") or key:find("location") then
+                log("info", "Airdrop state key: " .. tostring(k) .. " = " .. typeof(v))
+                if type(v) == "table" then
+                    for k2, v2 in pairs(v) do
+                        if typeof(v2) == "Vector3" then
+                            log("info", "  ." .. tostring(k2) .. " = " .. tostring(v2))
+                        elseif type(v2) ~= "table" then
+                            log("info", "  ." .. tostring(k2) .. " = " .. tostring(v2))
+                        end
+                    end
+                elseif typeof(v) == "Vector3" then
+                    log("info", "  = " .. tostring(v))
+                end
+            end
+        end
+    end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local gui = pg and pg:FindFirstChild("RojekGui")
+    if gui then
+        local shown = 0
+        for _, inst in ipairs(gui:GetDescendants()) do
+            if inst:IsA("GuiObject") then
+                local name = inst.Name:lower()
+                if name:find("bonus") or name:find("airdrop") or name:find("marker")
+                    or name:find("radar") or name:find("map") then
+                    if shown < 25 then
+                        shown = shown + 1
+                        log("info", "Airdrop GUI: " .. inst:GetFullName() ..
+                            " visible=" .. tostring(inst.Visible) ..
+                            " pos=" .. tostring(inst.AbsolutePosition))
+                        for ak, av in pairs(inst:GetAttributes()) do
+                            log("info", "  attr " .. tostring(ak) .. " = " .. tostring(av))
+                        end
+                    end
+                end
+            end
+        end
+    end
     dumpAirdropInfo(state.full)
 end
 
@@ -3927,6 +4030,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.5: camera restore, not-ready wait, airdrop area scan.")
+log("info", "Build 0.4.6: camera restore, airdrop diagnostics, convert no-GPS toast to area scan.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
