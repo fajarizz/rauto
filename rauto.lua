@@ -1,5 +1,5 @@
 --[[
-    Rojek AutoPilot  v0.2
+    Rojek AutoPilot  v0.3
     ---------------------------------------------------------------
     Built from Cobalt captures in this folder:
       * PlayerAction: AcceptOffer / DeclineOffer / CancelOrder /
@@ -93,6 +93,11 @@ local state = {
     nextOnlineAt = 0,
     onlineGaveUp = false,
     onlineSent = false,
+    phoneOpened = false,
+    dryHintShown = false,
+    lastKeyDriveAt = 0,
+    flyActive = false,
+    flyUnseatAt = nil,
     initialLoaded = false,
     pulling = false,
     full = nil,
@@ -129,6 +134,7 @@ local state = {
 -- ================================================================
 local log, updateStatus, destroy, copyLogs
 local setOnline, ensureOnline, getRig, stopMotion, clearAlign, pullInitialState
+local exitFly
 local applyState, scheduleAccept, setRoute, handleDialogue, handleReward
 local tryMount, driveTick, updateShop
 
@@ -352,6 +358,107 @@ local function rootOwnerName(root)
 end
 
 -- ================================================================
+-- Keyboard input driver (needed for anchored/controller-driven bikes)
+-- ================================================================
+local VIM
+pcall(function()
+    VIM = game:GetService("VirtualInputManager")
+end)
+
+local KEY_ENUM = {
+    W = Enum.KeyCode.W,
+    A = Enum.KeyCode.A,
+    S = Enum.KeyCode.S,
+    D = Enum.KeyCode.D,
+}
+local KEY_VK = { W = 87, A = 65, S = 83, D = 68 }
+local keyState = {}
+local keyboardApiWarned = false
+
+local function dispatchKey(name, down)
+    local ok = false
+    if VIM then
+        ok = pcall(function()
+            VIM:SendKeyEvent(down, KEY_ENUM[name], false, game)
+        end)
+    end
+    if not ok then
+        local fn
+        if down then
+            fn = keypress or keyPress
+        else
+            fn = keyrelease or keyRelease
+        end
+        if type(fn) == "function" then
+            ok = pcall(fn, KEY_VK[name])
+        end
+    end
+    if not ok and not keyboardApiWarned then
+        keyboardApiWarned = true
+        log("warn", "Keyboard input API unavailable (VirtualInputManager/keypress)")
+    end
+    return ok
+end
+
+local function setKey(name, down)
+    if keyState[name] == down then
+        return
+    end
+    keyState[name] = down
+    dispatchKey(name, down)
+end
+
+local function releaseKeys()
+    setKey("W", false)
+    setKey("A", false)
+    setKey("S", false)
+    setKey("D", false)
+end
+
+local function keyDrive(rig, dir)
+    setKey("W", true)
+    setKey("S", false)
+
+    local look = rig.root.CFrame.LookVector
+    local forward = Vector3.new(look.X, 0, look.Z)
+    if forward.Magnitude < 0.01 then
+        forward = dir
+    else
+        forward = forward.Unit
+    end
+    local right = forward:Cross(Vector3.new(0, 1, 0))
+    local side = right:Dot(dir)
+    local dot = math.clamp(forward:Dot(dir), -1, 1)
+    local angle = math.acos(dot)
+
+    if angle <= 0.07 then
+        setKey("A", false)
+        setKey("D", false)
+        state.lastKeyDriveAt = os.clock()
+        return
+    end
+
+    local left = side < 0
+    if CFG.steerInvert then
+        left = not left
+    end
+
+    -- Hold for big corrections, pulse for small ones to avoid oversteer.
+    local pulseOn = true
+    if angle <= 0.45 then
+        pulseOn = (os.clock() % 0.16) < 0.09
+    end
+    if pulseOn then
+        setKey("A", left)
+        setKey("D", not left)
+    else
+        setKey("A", false)
+        setKey("D", false)
+    end
+    state.lastKeyDriveAt = os.clock()
+end
+
+-- ================================================================
 -- GUI (horizontal: status+log left, controls right)
 -- ================================================================
 local guiParent
@@ -490,7 +597,7 @@ local subtitle = make("TextLabel", {
     Position = UDim2.fromOffset(48, 23),
     Size = UDim2.new(1, -60, 0, 14),
     BackgroundTransparency = 1,
-    Text = "v0.2  *  paused",
+    Text = "v0.3  *  paused",
     Font = Enum.Font.BuilderSans,
     TextSize = 10,
     TextColor3 = C.muted,
@@ -779,12 +886,13 @@ end
 local function onMaster(v)
     CFG.enabled = v
     if v then
-        log("info", "Autopilot enabled" .. (CFG.dryRun and " (dry run)" or " (LIVE)"))
+        log("info", "Autopilot enabled" .. (CFG.dryRun and " (dry run - server actions are only logged)" or " (LIVE)"))
         state.nextMountAt = 0
         state.spawnAttempts = 0
         state.onlineAttempts = 0
         state.nextOnlineAt = 0
         state.onlineGaveUp = false
+        state.phoneOpened = false
         if CFG.autoOnline and ensureOnline then
             ensureOnline(false)
         end
@@ -850,13 +958,13 @@ end
 local function onDrive(v)
     CFG.autoDrive = v
     if not v then
+        releaseKeys()
         local rig = getRig()
         if rig then
             stopMotion(rig)
         end
     end
 end
-
 local function onShop(v)
     CFG.autoShop = v
     if not v and state.shopPhase then
@@ -882,7 +990,7 @@ makeToggle(8, "Auto Shop", CFG.autoShop, onShop)
 makeToggle(9, "Debug Drive", CFG.debug, onDebug)
 
 -- driver mode cycler
-local MODES = { "Auto", "Velocity", "Seat", "CFrame", "Humanoid", "None" }
+local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Fly", "Humanoid", "None" }
 local modeRow = make("TextButton", {
     LayoutOrder = 2,
     Size = UDim2.new(1, 0, 0, 28),
@@ -929,6 +1037,10 @@ modeRow.Activated:Connect(function()
     state.autoPick = nil
     state.autoCandidate = nil
     state.autoCheckAt = 0
+    releaseKeys()
+    if exitFly then
+        exitFly()
+    end
     if newMode ~= "Velocity" and clearAlign then
         clearAlign()
     end
@@ -1310,6 +1422,10 @@ end
 local function invokeAction(name, payload)
     if CFG.dryRun then
         log("action", string.format("[dry] PlayerAction:%s %s", name, esc(payload and payload.OrderId or "{}")))
+        if not state.dryHintShown then
+            state.dryHintShown = true
+            log("warn", "Dry Run: no server actions are sent. Toggle Dry Run OFF for SpawnMotor/AcceptOffer/SetOnline.")
+        end
         return true, "dry-run"
     end
     if not R.PlayerAction then
@@ -1338,6 +1454,23 @@ function setOnline(onState)
     end)
 end
 
+local function findRojekGui()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    return pg and pg:FindFirstChild("RojekGui")
+end
+
+local function openPhone()
+    local gui = findRojekGui()
+    local bridge = gui and gui:FindFirstChild("ClientBridge")
+    if bridge and bridge:IsA("BindableFunction") then
+        local ok = pcall(function()
+            return bridge:Invoke("OpenPhone")
+        end)
+        return ok
+    end
+    return false
+end
+
 function ensureOnline(force)
     if not CFG.autoOnline and not force then
         return
@@ -1352,6 +1485,7 @@ function ensureOnline(force)
         state.onlineAttempts = 0
         state.nextOnlineAt = 0
         state.onlineGaveUp = false
+        state.phoneOpened = false
         return
     end
     local now = os.clock()
@@ -1373,6 +1507,15 @@ function ensureOnline(force)
     state.nextOnlineAt = now + math.min(3 + state.onlineAttempts * 2, 15)
     log("action", string.format("Online request (%d/6)", state.onlineAttempts))
     setOnline(true)
+
+    -- Remote SetOnline may be gated behind the phone app; open it as a fallback.
+    if state.onlineAttempts >= 2 and not state.phoneOpened then
+        state.phoneOpened = true
+        local opened = openPhone()
+        log("warn", opened
+            and "SetOnline not confirmed - phone opened; press Online once"
+            or "SetOnline not confirmed - open the phone and press Online once")
+    end
 end
 
 local function chooseDialogue(dialogueId, optionId)
@@ -1417,10 +1560,26 @@ function getRig()
     return { char = char, hum = hum, seat = seat, root = root, seated = seat ~= nil }
 end
 
+function exitFly()
+    state.flyUnseatAt = nil
+    if not state.flyActive then
+        return
+    end
+    state.flyActive = false
+    local rig = getRig()
+    if rig and rig.hum then
+        pcall(function()
+            rig.hum.PlatformStand = false
+        end)
+    end
+end
+
 function stopMotion(rig)
     if not rig then
         return
     end
+    exitFly()
+    releaseKeys()
     if rig.seat and rig.seat:IsA("VehicleSeat") then
         pcall(function()
             rig.seat.ThrottleFloat = 0
@@ -1518,6 +1677,48 @@ local function cframeDrive(rig, dir, speed, dt)
     else
         rig.root.CFrame = newRoot
     end
+    pcall(function()
+        rig.root.AssemblyLinearVelocity = Vector3.zero
+        rig.root.AssemblyAngularVelocity = Vector3.zero
+    end)
+end
+
+-- Fly: moves the character itself, bypassing the anchored bike/controller.
+-- Works on mobile because the local character is client-owned. The bike stays behind.
+local function flyDrive(dt, rig, dir, dist)
+    if rig.seated then
+        releaseKeys()
+        if not state.flyUnseatAt then
+            state.flyUnseatAt = os.clock()
+        end
+        pcall(function()
+            rig.hum.Sit = false
+            rig.hum.Jump = true
+        end)
+        if not CFG.dryRun and os.clock() - state.flyUnseatAt > 1.2 then
+            state.flyUnseatAt = os.clock() + 2
+            task.spawn(function()
+                invokeAction("DismountMotor", {})
+            end)
+        end
+        return
+    end
+    if not state.flyActive then
+        state.flyActive = true
+        state.flyUnseatAt = nil
+        log("action", "Fly: moving character along route (bike stays behind)")
+    end
+    pcall(function()
+        rig.hum.PlatformStand = true
+    end)
+    local speed = math.min(CFG.speed, 45)
+    local step = math.min(speed * dt, math.max(dist, 0))
+    if step <= 0 or not rig.root then
+        return
+    end
+    local pos = rig.root.Position
+    local newPos = pos + dir * step
+    rig.root.CFrame = CFrame.lookAt(newPos, newPos + Vector3.new(dir.X, 0, dir.Z))
     pcall(function()
         rig.root.AssemblyLinearVelocity = Vector3.zero
         rig.root.AssemblyAngularVelocity = Vector3.zero
@@ -1703,6 +1904,7 @@ function handleReward(payload)
     state.shopPath = nil
     state.autoPick = nil
     state.autoCandidate = nil
+    exitFly()
     clearAlign()
     log("reward", string.format(
         "Job reward: Rp %s (double Rp %s)  rating %s  perfect %s  streak %s",
@@ -1739,6 +1941,7 @@ local function clearJob(reason)
     state.shopNpc = nil
     state.autoPick = nil
     state.autoCandidate = nil
+    exitFly()
 end
 
 function scheduleAccept(order)
@@ -1802,6 +2005,7 @@ function applyState(snapshot)
             state.onlineAttempts = 0
             state.nextOnlineAt = 0
             state.onlineGaveUp = false
+            state.phoneOpened = false
         end
     end
     if type(snapshot.Profile) == "table" then
@@ -1832,6 +2036,7 @@ function applyState(snapshot)
             state.shopFinishAt = nil
             state.shopPath = nil
             state.shopNpc = nil
+            exitFly()
             log("info", string.format(
                 "Order %s  %s%s",
                 tostring(order.OrderId),
@@ -2158,6 +2363,7 @@ local function beginShopSequence(rig)
     state.shopRetryAt = 0
     state.shopFinishAt = nil
     state.shopTalkAt = 0
+    releaseKeys()
     log("action", "Merchant leg: dismounting to collect the order")
     task.spawn(function()
         invokeAction("DismountMotor", {})
@@ -2312,10 +2518,14 @@ end
 -- Driving
 -- ================================================================
 local function autoCandidateStep(mode)
-    if mode == "Seat" then
+    if mode == "Keyboard" then
+        return "Seat"
+    elseif mode == "Seat" then
         return "Velocity"
     elseif mode == "Velocity" then
         return "CFrame"
+    elseif mode == "CFrame" then
+        return "Fly"
     end
     return nil
 end
@@ -2405,7 +2615,11 @@ function driveTick(dt, rig)
         if rig.seated then
             if not state.autoPick then
                 if not state.autoCandidate then
-                    state.autoCandidate = (rig.seat and rig.seat:IsA("VehicleSeat")) and "Seat" or "Velocity"
+                    local preferred = "Seat"
+                    if UserInputService.KeyboardEnabled then
+                        preferred = "Keyboard"
+                    end
+                    state.autoCandidate = (rig.seat and rig.seat:IsA("VehicleSeat")) and preferred or "Velocity"
                     state.autoCheckAt = now + 2
                     state.autoSamplePos = rig.root.Position
                     state.autoSampleWp = state.wpIndex
@@ -2420,6 +2634,9 @@ function driveTick(dt, rig)
                         local nextMode = autoCandidateStep(state.autoCandidate)
                         if nextMode then
                             log("warn", "Auto drive: no movement on " .. state.autoCandidate .. ", trying " .. nextMode)
+                            if state.autoCandidate == "Keyboard" then
+                                releaseKeys()
+                            end
                             state.autoCandidate = nextMode
                             state.autoCheckAt = now + 2
                             state.autoSamplePos = rig.root.Position
@@ -2428,8 +2645,8 @@ function driveTick(dt, rig)
                             state.reverseUntil = 0
                             clearAlign()
                         else
-                            state.autoPick = "CFrame"
-                            log("warn", "Auto drive: no mode confirmed - check anchored/owner in diagnostics")
+                            state.autoPick = state.autoCandidate
+                            log("warn", "Auto drive: no mode confirmed for " .. tostring(state.autoCandidate))
                         end
                     end
                 end
@@ -2451,11 +2668,17 @@ function driveTick(dt, rig)
         return
     end
 
-    if not rig.seated then
+    if mode == "Fly" then
+        state.driveReason = string.format("Fly wp %d/%d d=%.0f", idx, #wps, d)
+        flyDrive(dt, rig, dir, dist)
+    elseif not rig.seated then
         state.driveReason = "on foot -> " .. mode
         if rig.hum then
             rig.hum:MoveTo(aim)
         end
+    elseif mode == "Keyboard" then
+        state.driveReason = string.format("Keyboard wp %d/%d d=%.0f", idx, #wps, d)
+        keyDrive(rig, dir)
     elseif mode == "Seat" then
         state.driveReason = string.format("Seat wp %d/%d d=%.0f", idx, #wps, d)
         if rig.seat and rig.seat:IsA("VehicleSeat") then
@@ -2477,8 +2700,8 @@ function driveTick(dt, rig)
         setVelocity(rig, dir, desiredSpeed, dt)
     end
 
-    -- Stuck detection (not meaningful for CFrame or while Auto is testing modes).
-    if rig.seated and mode ~= "CFrame" and not autoSelecting then
+    -- Stuck detection (not meaningful for CFrame/Keyboard/Fly or while Auto is testing modes).
+    if rig.seated and mode ~= "CFrame" and mode ~= "Keyboard" and mode ~= "Fly" and not autoSelecting then
         local v = rig.root.AssemblyLinearVelocity
         local horiz = math.sqrt(v.X * v.X + v.Z * v.Z)
         if horiz < 2.5 and desiredSpeed > 5 then
@@ -2542,7 +2765,7 @@ function updateStatus()
     end
 
     stateLabel.Text = "<font color='#" .. hex(color) .. "'>o</font>  " .. esc(label)
-    subtitle.Text = "v0.2  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
+    subtitle.Text = "v0.3  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
 
     local wpTotal = #state.waypoints
     local left = 0
@@ -2660,6 +2883,13 @@ on(RunService.Heartbeat, function(dt)
         uiAcc = 0
         updateStatus()
     end
+
+    -- Release synthetic movement keys if the keyboard driver stopped
+    -- producing frames (pause, arrival, mode switch, respawn, error).
+    if os.clock() - (state.lastKeyDriveAt or 0) > 0.35 then
+        releaseKeys()
+    end
+
     if not CFG.enabled then
         return
     end
@@ -2680,7 +2910,10 @@ on(RunService.Heartbeat, function(dt)
         updateShop(rig)
     end
 
-    if not rig.seated and CFG.autoMount and not state.shopPhase then
+    local flyWanted = (CFG.driverMode == "Fly")
+        or (state.autoPick == "Fly")
+        or (state.autoCandidate == "Fly")
+    if not rig.seated and CFG.autoMount and not state.shopPhase and not flyWanted then
         mountAcc = mountAcc + dt
         if mountAcc >= 0.5 then
             mountAcc = 0
@@ -2719,6 +2952,8 @@ end)
 function destroy()
     CFG.enabled = false
     state.dead = true
+    exitFly()
+    releaseKeys()
     local rig = getRig()
     if rig then
         stopMotion(rig)
@@ -2753,13 +2988,76 @@ function destroy()
     _G.RojekAuto = nil
 end
 
+local function inspectClientModule(name)
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local client = ps and ps:FindFirstChild("RojekClient")
+    local mod = client and client:FindFirstChild(name)
+    if not mod then
+        log("warn", "Inspect " .. name .. ": module not found")
+        return
+    end
+    local ok, res = pcall(require, mod)
+    if not ok then
+        log("warn", "Inspect " .. name .. ": " .. tostring(res))
+        return
+    end
+    if type(res) ~= "table" then
+        log("info", "Inspect " .. name .. ": " .. typeof(res))
+        return
+    end
+    log("info", "Inspect " .. name .. ":")
+    local shown = 0
+    for k, v in pairs(res) do
+        shown = shown + 1
+        if shown <= 40 then
+            log("info", string.format("  %s = %s", tostring(k), typeof(v)))
+        end
+    end
+end
+
+local function dumpPhoneButtons()
+    local gui = findRojekGui()
+    if not gui then
+        log("warn", "DumpPhone: RojekGui not found - open the phone first")
+        return
+    end
+    local count = 0
+    for _, inst in ipairs(gui:GetDescendants()) do
+        if inst:IsA("GuiButton") and inst.Visible then
+            local text = inst:IsA("TextButton") and inst.Text or ""
+            log("info", string.format(
+                "%s | %q | %d,%d | %dx%d",
+                inst:GetFullName(),
+                text,
+                inst.AbsolutePosition.X,
+                inst.AbsolutePosition.Y,
+                inst.AbsoluteSize.X,
+                inst.AbsoluteSize.Y
+            ))
+            count = count + 1
+            if count >= 40 then
+                break
+            end
+        end
+    end
+    log("info", "DumpPhone: " .. count .. " visible buttons")
+end
+
 _G.RojekAuto = {
     Destroy = destroy,
     Config = CFG,
     State = state,
+    InspectControllers = function()
+        log("info", "InspectControllers: dumping client modules...")
+        inspectClientModule("VehicleInputController")
+        inspectClientModule("AutoDriveController")
+        inspectClientModule("NavigationController")
+        inspectClientModule("AppController")
+    end,
+    DumpPhone = dumpPhoneButtons,
 }
 
 updateStatus()
-log("info", "Rojek AutoPilot v0.2 loaded. Master OFF. RightShift hides the panel.")
+log("info", "Rojek AutoPilot v0.3 loaded. Master OFF. RightShift hides the panel.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
