@@ -4487,6 +4487,29 @@ local function quoteExchange(args)
     return ok, res
 end
 
+local function tradeExchange(quoteId)
+    local rojek = ReplicatedStorage:FindFirstChild("Rojek")
+    local remotes = rojek and rojek:FindFirstChild("Remotes")
+    local ce = remotes and remotes:FindFirstChild("CityExchange")
+    if not ce then
+        log("warn", "CityExchange remote not found")
+        return false
+    end
+    if type(quoteId) ~= "string" or quoteId == "" then
+        log("warn", "TradeExchange needs a QuoteId")
+        return false
+    end
+    local ok, res = pcall(function()
+        return ce:InvokeServer("Trade", { QuoteId = quoteId })
+    end)
+    if ok then
+        log("info", "Trade -> " .. dumpValue(res, 0))
+    else
+        log("warn", "Trade failed: " .. tostring(res))
+    end
+    return ok, res
+end
+
 local function dumpAirdrop()
     log("info", string.format("Airdrop: pending=%s busy=%s area=%s pos=%s",
         tostring(state.airdropPending), tostring(state.airdropBusy),
@@ -4585,10 +4608,11 @@ _G.RojekAuto = {
     DumpExchange = dumpExchange,
     HookExchange = hookExchange,
     QuoteExchange = quoteExchange,
+    TradeExchange = tradeExchange,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.23: QuoteExchange helper, value-printing exchange hook.")
+log("info", "Build 0.4.24: Quote/Trade helpers for quote-lock testing.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
