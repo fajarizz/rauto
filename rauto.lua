@@ -1542,6 +1542,11 @@ function ensureOnline(force)
         state.phoneOpened = false
         return
     end
+    -- SetOnline is rejected while an order is active ("Tidak dapat mengubah
+    -- status saat sedang mengerjakan order"). Wait until the job is done.
+    if state.order and state.jobState ~= "OfferPending" and not force then
+        return
+    end
     local now = os.clock()
     if not force and now < state.nextOnlineAt then
         return
@@ -3379,10 +3384,14 @@ on(RunService.Heartbeat, function(dt)
     local warpWanted = (CFG.driverMode == "Fly" or CFG.driverMode == "Teleport")
         or (state.autoPick == "Fly" or state.autoPick == "Teleport")
         or (state.autoCandidate == "Fly" or state.autoCandidate == "Teleport")
-    -- At a dropoff the game expects the courier on foot handing over the
-    -- package. Do not mount (or get yanked back to the bike) there.
-    local atDropoff = (state.jobState == "AtDropoff")
-    if atDropoff and rig.seated then
+    -- Rosend/Rofood/Romart pickups are on foot (package/counter). Only a
+    -- Rojek passenger pickup needs the bike. At dropoffs always stay on foot.
+    local waitOnFoot = (state.jobState == "AtPickup" or state.jobState == "PickupProcessing")
+        and state.service ~= "Rojek"
+    local stayOnFoot = (state.jobState == "AtDropoff")
+        or waitOnFoot
+        or (state.arrived and state.jobState == "ToPickup" and state.service ~= "Rojek")
+    if stayOnFoot and rig.seated then
         releaseKeys()
         pcall(function()
             rig.hum.Sit = false
@@ -3393,7 +3402,7 @@ on(RunService.Heartbeat, function(dt)
     -- bike is spawned/recalled at the destination for passenger pickups.
     local warpActive = warpWanted and not state.arrived
     if not rig.seated and CFG.autoMount and not state.shopPhase
-        and not warpActive and not atDropoff then
+        and not warpActive and not stayOnFoot then
         mountAcc = mountAcc + dt
         if mountAcc >= 0.5 then
             mountAcc = 0
