@@ -1321,19 +1321,24 @@ state.refreshStockView = function(force)
             return
         end
         local ok, snap = pcall(function()
-            return R.CityExchange:InvokeServer("Snapshot")
+            return R.CityExchange:InvokeServer("Snapshot", nil)
         end)
         state.stockRefreshBusy = false
         if not ok or type(snap) ~= "table" or not snap.Ok then
+            local reason = type(snap) == "table" and snap.Reason or snap
+            state.stockWaiting = reason == "Wait"
+            local wait = state.stockWaiting and state.nextExchangeWait(snap) or nil
+            state.stockNextRefreshAt = os.clock() + (wait or (state.stockWaiting and 1 or 2))
             if state.stockStatus then
-                local reason = type(snap) == "table" and snap.Reason or snap
-                state.stockWaiting = reason == "Wait"
                 state.stockStatus.Text = state.stockWaiting
-                    and "Waiting for the next update..."
+                    and (wait and string.format("Waiting %.1fs for the next update...", wait)
+                        or "Waiting for the next update...")
                     or ("Snapshot: " .. summarizeResult(snap))
             end
             return
         end
+        state.stockNextRefreshAt = os.clock()
+            + (state.nextExchangeWait(snap) or 4)
         if state.stockWaiting and state.stockStatus and not state.stockTradeBusy then
             state.stockStatus.Text = "Ready"
         end
@@ -2406,6 +2411,25 @@ local function smaOfLast(closes, n)
     return sum / count
 end
 
+state.nextExchangeWait = function(snap)
+    local nextUpdate = type(snap) == "table" and tonumber(snap.NextUpdate) or nil
+    if not nextUpdate and type(snap) == "table"
+        and type(snap.State) == "table" then
+        nextUpdate = tonumber(snap.State.NextUpdate)
+    end
+    if not nextUpdate then
+        return nil
+    end
+    local now = os.time()
+    local ok, t = pcall(function()
+        return workspace:GetServerTimeNow()
+    end)
+    if ok and tonumber(t) then
+        now = tonumber(t)
+    end
+    return math.clamp(nextUpdate - now + 0.35, 0.5, 5)
+end
+
 local function exchangeTick()
     if not (CFG.exchangeAuto or CFG.exchangeAutoDeposit or CFG.exchangeLimitArmed)
         or state.exchangeBusy or state.dead then
@@ -2424,12 +2448,16 @@ local function exchangeTick()
             return
         end
         local ok, snap = pcall(function()
-            return R.CityExchange:InvokeServer("Snapshot")
+            return R.CityExchange:InvokeServer("Snapshot", nil)
         end)
         if not ok or type(snap) ~= "table" or not snap.Ok then
             local reason = type(snap) == "table" and snap.Reason or snap
             if reason ~= "Wait" then
                 log("info", "Exchange snapshot: " .. tostring(reason))
+                state.exchangeNextAt = os.clock() + 2
+            else
+                state.exchangeNextAt = os.clock()
+                    + (state.nextExchangeWait(snap) or 2)
             end
             state.exchangeBusy = false
             return
@@ -2676,10 +2704,15 @@ function exchangeStatus()
         return
     end
     local ok, snap = pcall(function()
-        return R.CityExchange:InvokeServer("Snapshot")
+        return R.CityExchange:InvokeServer("Snapshot", nil)
     end)
     if not ok or type(snap) ~= "table" or not snap.Ok then
-        log("warn", "Exchange status: snapshot failed: " .. summarizeResult(snap))
+        local detail = summarizeResult(snap)
+        local wait = state.nextExchangeWait(snap)
+        if wait then
+            detail = detail .. string.format("  retry in %.1fs", wait)
+        end
+        log("warn", "Exchange status: snapshot failed: " .. detail)
         return
     end
     local st = snap.State or {}
@@ -5601,7 +5634,7 @@ local function dumpExchange()
         local ce = remotes:FindFirstChild("CityExchange")
         if ce then
             local ok, snap = pcall(function()
-                return ce:InvokeServer("Snapshot")
+                return ce:InvokeServer("Snapshot", nil)
             end)
             if ok then
                 log("info", "CityExchange Snapshot:")
