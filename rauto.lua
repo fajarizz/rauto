@@ -3854,8 +3854,16 @@ if R.Notification then
                 state.pickupPromptAt = 0
                 state.lastDialogueKey = nil
             end
-            local isBonus = lower:find("paket bonus", 1, true) or lower:find("airdrop", 1, true)
-                or lower:find("bonus package", 1, true) or lower:find("paket hadiah", 1, true)
+            local kind = tostring(payload.Kind or ""):lower()
+            local announced = lower:find("muncul", 1, true)
+                or lower:find("appeared", 1, true)
+                or lower:find("incoming", 1, true)
+                or lower:find("cek peta", 1, true)
+            local isBonus = kind ~= "success" and announced
+                and (lower:find("paket bonus", 1, true)
+                    or lower:find("airdrop", 1, true)
+                    or lower:find("bonus package", 1, true)
+                    or lower:find("paket hadiah", 1, true))
             if isBonus then
                 local area = msg:match("[Dd]i%s+([^!%.]+)")
                 if area then
@@ -4295,6 +4303,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.16: ground on latched arrival, no hover at dropoff.")
+log("info", "Build 0.4.17: ignore other players' bonus claims, prompt/ground fixes.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
