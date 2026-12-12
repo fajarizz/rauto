@@ -162,12 +162,18 @@ This avoids HTTP entirely but is executor-specific.
 
 ### If GitHub raw is blocked
 
-Some executors filter `raw.githubusercontent.com`. The loader already tries:
+Some ISPs/executors block or hang on `raw.githubusercontent.com`. The loader tries the
+CDNs **first** so a hanging raw request can never stop it:
 
-- jsDelivr: `https://cdn.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
-- Statically: `https://cdn.statically.io/gh/<user>/<repo>/main/rauto.lua`
+1. jsDelivr: `https://cdn.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
+2. Fastly jsDelivr: `https://fastly.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
+3. Gcore jsDelivr: `https://gcore.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
+4. GitHub raw: `https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua`
+5. raw.githack: `https://raw.githack.com/<user>/<repo>/main/rauto.lua`
 
-CDN copies can lag behind a commit; GitHub raw + `?v=os.time()` is the freshest.
+If every URL fails, the loader prints each failure and falls back to `readfile("rauto.lua")`
+when the executor supports a workspace. CDN copies can lag behind a commit; GitHub raw is
+the freshest.
 
 ### Private repos
 
