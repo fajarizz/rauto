@@ -1,5 +1,5 @@
 --[[
-    Rojek AutoPilot  v0.3
+    Rojek AutoPilot  v0.4
     ---------------------------------------------------------------
     Built from Cobalt captures in this folder:
       * PlayerAction: AcceptOffer / DeclineOffer / CancelOrder /
@@ -626,7 +626,7 @@ local subtitle = make("TextLabel", {
     Position = UDim2.fromOffset(48, 23),
     Size = UDim2.new(1, -60, 0, 14),
     BackgroundTransparency = 1,
-    Text = "v0.3  *  paused",
+    Text = "v0.4  *  paused",
     Font = Enum.Font.BuilderSans,
     TextSize = 10,
     TextColor3 = C.muted,
@@ -1502,6 +1502,11 @@ function setOnline(onState)
             task.wait(0.5)
             invokeAction("RecordTutorialStep", { EventKey = "OpenDriverApp" })
             task.wait(0.5)
+        end
+        if state.order and state.jobState ~= "OfferPending" then
+            log("info", "SetOnline skipped - order active")
+            state.onlineBusy = false
+            return
         end
         invokeAction("SetOnline", { Online = onState and true or false })
         state.onlineBusy = false
@@ -3236,7 +3241,7 @@ function updateStatus()
     end
 
     stateLabel.Text = "<font color='#" .. hex(color) .. "'>o</font>  " .. esc(label)
-    subtitle.Text = "v0.3  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
+    subtitle.Text = "v0.4  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
 
     local wpTotal = #state.waypoints
     local left = 0
@@ -3605,6 +3610,7 @@ _G.RojekAuto = {
 }
 
 updateStatus()
-log("info", "Rojek AutoPilot v0.3 loaded. Master OFF. RightShift hides the panel.")
+log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
+log("info", "Build 0.4: on-foot pickups, full prompt hold, Golden Only.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
