@@ -1469,9 +1469,11 @@ function setOnline(onState)
     state.onlineSent = true
     task.spawn(function()
         -- SetOnline is gated behind the phone tutorial steps. The working
-        -- manual flow is: open phone -> open driver app -> SetOnline.
-        -- RecordTutorialStep mirrors those two taps on the server.
+        -- manual flow is: cancel Rojek service -> open phone -> open driver
+        -- app -> SetOnline. RecordTutorialStep mirrors the two taps.
         if onState then
+            invokeAction("ToggleService", { ServiceType = "Rojek", Enabled = false })
+            task.wait(0.3)
             invokeAction("RecordTutorialStep", { EventKey = "OpenPhone" })
             task.wait(0.5)
             invokeAction("RecordTutorialStep", { EventKey = "OpenDriverApp" })
