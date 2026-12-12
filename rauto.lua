@@ -50,6 +50,7 @@ local CFG = {
     autoDrive = true,
     autoShop = true,
     collectAirdrop = true,
+    freeBox = true,
     goldenOnly = false,
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
@@ -142,6 +143,8 @@ local state = {
     airdropStartAt = 0,
     airdropNextAt = 0,
     airdropReachedAt = nil,
+    boxBusy = false,
+    boxNextCheckAt = 0,
     shopLastMove = nil,
     shopWarned = false,
     shopFinishAt = nil,
@@ -1448,6 +1451,7 @@ local function resolveRemotes()
         "RewardFx",
         "Notification",
         "GetInitialState",
+        "GachaAction",
     }
     local all = true
     for i = 1, #names do
@@ -1490,6 +1494,60 @@ local function invokeAction(name, payload)
         log("error", string.format("PlayerAction:%s failed: %s", name, tostring(res)))
     end
     return ok, res
+end
+
+-- Claim the free stored Daily box. One normal open only; do not touch
+    -- Count/cooldown/state tricks.
+local function checkFreeBox()
+    if not CFG.freeBox or state.boxBusy or state.dead then
+        return
+    end
+    if state.order or state.airdropBusy or state.airdropPending then
+        return
+    end
+    local now = os.clock()
+    if now < state.boxNextCheckAt then
+        return
+    end
+    state.boxBusy = true
+    state.boxNextCheckAt = now + 120
+    task.spawn(function()
+        if CFG.dryRun then
+            log("action", "[dry] GachaAction:State / Open Daily")
+            state.boxBusy = false
+            return
+        end
+        invokeAction("GarageMode", { Open = true })
+        task.wait(0.6)
+        if R.GachaAction then
+            local ok, sres = pcall(function()
+                return R.GachaAction:InvokeServer("State")
+            end)
+            if ok and type(sres) == "table" then
+                local free = tonumber(sres.freeStored) or 0
+                local wait = tonumber(sres.nextFreeIn) or 120
+                log("info", string.format("Free box stored=%d next=%s",
+                    free, tostring(sres.nextFreeIn or "?")))
+                if free > 0 and not sres.restricted then
+                    local ook, ores = pcall(function()
+                        return R.GachaAction:InvokeServer("Open", { BoxId = "Daily", Count = 1 })
+                    end)
+                    if ook then
+                        log("reward", "Daily box opened: " .. summarizeResult(ores))
+                    else
+                        log("warn", "Daily box open failed: " .. tostring(ores))
+                    end
+                end
+                state.boxNextCheckAt = os.clock() + math.clamp(wait, 60, 600)
+            else
+                log("warn", "GachaAction State failed: " .. tostring(sres))
+            end
+        else
+            log("warn", "GachaAction remote missing")
+        end
+        invokeAction("GarageMode", { Open = false, Drive = false })
+        state.boxBusy = false
+    end)
 end
 
 function setOnline(onState)
@@ -1564,6 +1622,9 @@ function ensureOnline(force)
         return
     end
     if (state.airdropBusy or state.airdropPending) and not force then
+        return
+    end
+    if state.boxBusy and not force then
         return
     end
     local now = os.clock()
@@ -3686,6 +3747,11 @@ on(RunService.Heartbeat, function(dt)
         return
     end
 
+    if CFG.freeBox and not state.order and not state.airdropBusy
+        and not state.airdropPending then
+        checkFreeBox()
+    end
+
     if CFG.autoOnline and not CFG.dryRun then
         ensureOnline(false)
     end
@@ -4011,6 +4077,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.7: no auto mount in Teleport/Fly, strict airdrop scan, camera restore.")
+log("info", "Build 0.4.8: free Daily box, no warp mount, strict airdrop, camera restore.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
