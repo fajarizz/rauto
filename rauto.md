@@ -1,0 +1,192 @@
+# Rojek AutoPilot v0.3
+
+Single-file executor script with a wide in-game panel for the Rojek client captured in this folder.
+
+## What changed in v0.3
+
+- **Fly driver for mobile**: the game's bike is anchored and only unanchors on real input, so keyboard simulation does nothing on a phone. Fly dismounts and moves the **character** along the server waypoints at up to 45 studs/s via `CFrame`; the local character is client-owned, so it actually moves. The bike stays behind.
+- **Inspection helpers**: `_G.RojekAuto.InspectControllers()` dumps the client controller module keys (`VehicleInputController`, `AutoDriveController`, …), and `_G.RojekAuto.DumpPhone()` lists visible phone buttons. Useful for finding a native mobile drive API or the Online button.
+
+## What changed in v0.2
+
+- **Wide horizontal panel** (800×450, auto-scaled): status + log on the left, all controls on the right. No more tall scrolling column.
+- **Copy logs** button, plus `online` and `clear` in the log header. Falls back to a selectable popup if the executor has no clipboard API.
+- **Merchant pickup flow**: on Rofood/Rosend/Romart the first leg is the shop. The script stops, invokes `DismountMotor`, walks to the cashier (PathfindingService + `ShopStaff`/customer model lookup), auto-answers the handover dialogue (`take`), then remounts and follows the customer leg.
+- **Auto driver selection**: `Keyboard → Seat → Velocity → CFrame → Fly` (Keyboard first on PC, Fly last on mobile), locked onto whichever actually moves. The probe log explains why.
+- **Verified Auto Online**: retries against `StateSync.Availability`, backs off, gives up after 6 attempts, and the `online` log button forces a fresh try. After two failed attempts it opens the phone as a fallback.
+- **Drive diagnostics** box (seat, mode, anchored, owner, wp, speed, shop phase) and a `Debug Drive` toggle.
+
+## Flow
+
+1. **Mount** — `SpawnMotor`, then sit in a seat that is either owner-tagged, newly spawned by our call, or the nearest empty unowned seat.
+2. **Accept** — `OfferPending` → `AcceptOffer {OrderId}` after a short mount head start.
+3. **Drive** — follows `RouteUpdate` / `StateSync.ActiveRoute` waypoints; latest route wins, including mid-leg reroutes.
+4. **Rojek** — pickup dialogue (`board`) → dropoff → hold for `RewardFx`.
+5. **Rofood / Rosend / Romart** — merchant leg → dismount → walk to cashier/sender → `take` dialogue → remount → **new route** to the customer → dropoff → reward.
+6. Rombongan / `SecondLocationId` orders add another dropoff leg; it is handled by simply following the next server route.
+
+## GUI
+
+Left side:
+
+- **Status card** — state, job/service/availability/seat/speed, target/leg/remaining waypoints, last reward, current drive reason.
+- **Log** — color-coded, copyable. Header buttons: `online`, `copy`, `clear`.
+
+Right side:
+
+- Toggles: Master, Dry Run, Auto Online, Auto Accept, Auto Mount, Auto Dialogue, Auto Drive, Auto Shop, Debug Drive.
+- Driver mode cycler: `Auto`, `Keyboard`, `Velocity`, `Seat`, `CFrame`, `Fly`, `Humanoid`, `None`.
+- Cruise speed, reply delay, accept delay steppers.
+- Diagnostics box (live): seat, active mode, anchored, network owner, waypoint progress, shop phase, drive reason.
+
+RightShift hides/shows the panel. X destroys the script and disconnects it.
+
+## Why the bike may have been standing still
+
+The real-game probe from testing showed `root=Chassis anchored=true owner=unknown`: the bike is anchored by the game until it receives actual drive input, so Seat, Velocity and even local CFrame writes all get reverted. On mobile there is no keyboard to fake, so v0.3 handles it in layers:
+
+- **Auto** tries seat throttle/steer, direct velocity, per-frame bike CFrame, and finally **Fly** (character movement). It logs each switch and locks the first mode that actually moves.
+- **Fly** dismounts the character and moves it along the route at up to 45 studs/s via `CFrame`, roughly ground level. This works on mobile because the local character is client-owned; the anchored bike is irrelevant to it. **The bike stays behind.**
+- The **Drive probe** line logs the seat name, assembly root, `Anchored`, network owner, and mode.
+- `Drive[...]` debug lines (every 2 s) show waypoint, distance, velocity, seat and anchored state.
+- If you still see `seat=no`, the problem is mounting, not driving. The log warns when no owned/new `VehicleSeat` appears after two `SpawnMotor` attempts.
+- If Fly itself doesn't move, the game is rejecting client character CFrame too; the log will keep `d=` constant.
+
+Use `copy` and send the `Drive probe` / `Drive[...]` / `Auto drive` lines if it still does not move.
+
+## Merchant pickup (Rofood / Rosend / Romart)
+
+- Detected by `ServiceType` + `TwoLeg`, and by the current route target matching `order.PickupLocationId`.
+- On arrival: stop → `DismountMotor` → local unseat fallback → mount is suppressed.
+- NPC lookup order: `workspace.RojekRuntime.ShopStaff` matching the route location id, then any cashier/staff, then `workspace.RojekRuntime.Customers` matching the order id.
+- Pathfinding walks to the NPC; if a `ProximityPrompt` exists on the NPC it is held briefly.
+- The dialogue handler prefers `take`/`ambil` while in the shop.
+- After replying (or receiving the next non-merchant route), mount is re-enabled, the bike is reacquired (`Seat:Sit` or `SpawnMotor`), and the customer leg begins.
+
+If the shop NPC cannot be found, the log warns after 12 s; the script still answers a dialogue if the server sends one.
+
+## Dry Run
+
+Dry Run blocks **all** server action remotes: `SpawnMotor`, `AcceptOffer`, `SetOnline`, `DismountMotor`, and `Dialogue:Choose`. The log still prints them as `[dry] ...`, so the state machine looks like it is working while nothing is sent. Use it to watch routes and driving; turn it off when you want the script itself to accept/spawn/go online. After toggling Dry Run off, a still-pending offer is accepted automatically.
+
+## Auto Online
+
+- `StateSync.Availability` is tracked; every change is logged.
+- If it is not `Online` while the automation is running (and not Dry Run), `SetOnline(true)` is retried with backoff (6 attempts).
+- The `online` button in the log header forces a retry. After two failed attempts the script opens the phone through the game's `ClientBridge` so you can press Online; if the remote stays ignored, the phone click is the reliable path for now.
+- `SetOnline` runs in its own thread so it never stalls driving.
+
+## Inspection helpers (use these if Fly breaks the job flow)
+
+The clean mobile solution would be to call the game's own driving routine instead of flying. Run these once in the executor console while the game is running and send the output:
+
+```lua
+_G.RojekAuto.InspectControllers()
+```
+
+It logs the keys/types of `VehicleInputController`, `AutoDriveController`, `NavigationController`, and `AppController`. If `VehicleInputController` exposes a throttle/steer/input setter, we can wire it and keep the bike/game flow intact.
+
+For the Online button:
+
+```lua
+_G.RojekAuto.DumpPhone()
+```
+
+Open the phone dashboard first; it logs every visible `GuiButton` with its full name, text, position, and size.
+
+## Recommended test
+
+1. Run with **Dry Run ON**, Master ON, watch the probe/diagnostics.
+2. Take an offer manually. Confirm the log reads `Route -> ...`; on mobile Auto should reach `Auto drive: trying Fly` and then `Auto drive locked: Fly` (or switch the mode cycler to **Fly** directly to skip the trials).
+3. If it moves, you can leave Dry Run OFF for a real run. `SetOnline`, `AcceptOffer`, `Dialogue:Choose`, `SpawnMotor`, `DismountMotor` then fire for real.
+4. For the first live delivery, keep Debug Drive ON and watch the merchant dismount/walk/remount sequence. With Fly the bike stays behind, so remount is intentionally skipped.
+
+## Tuning
+
+| Symptom | Fix |
+|---|---|
+| Mount fail | Check log for seat detection; add the real owner attribute to `OWNER_ATTRS` |
+| Bike moves oddly on CFrame | Use `Velocity`/`Seat`, or keep `Auto` and inspect which mode locked |
+| Stops short of trigger | Lower `CFG.arriveRadius` (default 8) |
+| Cashier not found | Check the NPC's actual parent/name; adjust `findShopNpc` |
+| No online | Press `online`; inspect the `SetOnline ->` response in the log |
+| Steering reversed in Seat mode | `CFG.steerInvert = true` |
+
+## Caveats
+
+- No route is computed locally; the script only follows server waypoints.
+- `Fly` moves your character, not the bike. For Rojek pickups the customer may still board based on player proximity, but if the game requires the actual bike at the customer, Fly can break that leg. Deliveries (Rofood/Rosend/Romart) are the best fit because the merchant leg already happens on foot.
+- `Fly`/`CFrame` bypass collisions and are the riskiest movement layers. Keep the speed reasonable (45 cap) and test one order at a time.
+- `CFrame`/velocity overrides, flying, and forced seating may violate the game's rules or server validation.
+- The dismount/remount shop flow is inferred from your description plus the captured cashier dialogue; the NPC names/ranges may need small adjustments.
+
+## Hosting / loading remotely (fixes the executor paste limit)
+
+The script is ~82 KB; some executor editors cap a single pasted script. Keep `rauto.lua` online and paste only `RojekAutoLoader.lua`, which downloads and `loadstring`s it.
+
+### Option A — public GitHub repo (recommended)
+
+1. Create a new **public** repo, e.g. `rojek-autopilot`.
+2. In the repo: **Add file → Upload files**, and upload `rauto.lua` (the name is arbitrary).
+3. Open the file and click **Raw**. The URL looks like:
+   ```
+   https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua
+   ```
+   Use `master` instead of `main` if that is your default branch.
+4. Edit the top of `RojekAutoLoader.lua`:
+   ```lua
+   local REPO = "yourname/rojek-autopilot"
+   local BRANCH = "main"
+   local FILE = "rauto.lua"
+   ```
+5. Paste **only the loader** into the executor. Re-running it fetches your newest commit (the loader appends `?v=os.time()` so GitHub's raw cache does not serve an old copy).
+
+### Option B — secret Gist (unlisted, no repo needed)
+
+1. gist.github.com → filename `rauto.lua` → **Create secret gist**.
+2. Click **Raw**; the URL is `https://gist.githubusercontent.com/<user>/<gist-id>/raw/rauto.lua`.
+3. Put that URL into the loader (or directly into `game:HttpGet`). Editing the gist keeps the same `/raw/` URL; the un-hashed form follows the latest revision.
+
+Secret gists are unlisted, not private: anyone with the URL can read it.
+
+### Option C — executor workspace file
+
+If your executor exposes `readfile` (Wave/Delta/Swift workspaces, etc.):
+
+1. Put `rauto.lua` in the executor's workspace/auto-exec folder.
+2. Run:
+   ```lua
+   loadstring(readfile("rauto.lua"), "RojekAuto")()
+   ```
+This avoids HTTP entirely but is executor-specific.
+
+### If GitHub raw is blocked
+
+Some executors filter `raw.githubusercontent.com`. The loader already tries:
+
+- jsDelivr: `https://cdn.jsdelivr.net/gh/<user>/<repo>@main/rauto.lua`
+- Statically: `https://cdn.statically.io/gh/<user>/<repo>/main/rauto.lua`
+
+CDN copies can lag behind a commit; GitHub raw + `?v=os.time()` is the freshest.
+
+### Private repos
+
+A plain raw URL does **not** work for private repos. You would have to send a GitHub token from the loader, which anyone who sees the loader can read — do not do that. Use a public repo, a secret gist, or a random-path static host instead.
+
+### What not to publish
+
+Upload only `rauto.lua`, `RojekAutoLoader.lua`, and this README. The other `.lua` files in this folder are Cobalt captures containing session data and other players' names/ids; do not push them to a public repo.
+
+### Loader (minimal version)
+
+```lua
+local url = "https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua?v=" .. os.time()
+local ok, code = pcall(game.HttpGet, game, url)
+if not ok then warn("fetch failed: " .. tostring(code)) return end
+local fn, err = loadstring(code, "RojekAuto")
+if not fn then warn("compile failed: " .. tostring(err)) return end
+local ok2, err2 = pcall(fn)
+if not ok2 then warn("runtime error: " .. tostring(err2)) end
+```
+
+If the executor has no `setclipboard`, the log's `copy` button falls back to a selectable popup; that does not affect remote loading.
