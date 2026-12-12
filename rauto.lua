@@ -1914,10 +1914,11 @@ function setRoute(route)
         local rig = getRig()
         local pos = rig and rig.root.Position or Vector3.new(0, 0, 0)
         local sameTarget = prevTarget ~= "" and prevTarget == tostring(route.TargetLocationId or "")
-        -- The server re-sends the route while the order is being prepared.
-        -- Do not reset arrival and drive off again if we are already there.
+        -- Anchor on the exact order point; the server re-sends the route with
+        -- new waypoints while the player is already standing at the door.
+        local anchor = state.routeTargetPos or wps[#wps]
         local stillThere = sameTarget and state.arrived
-            and flatDist(pos, wps[#wps]) <= CFG.arriveRadius
+            and flatDist(pos, anchor) <= math.max(CFG.arriveRadius * 3, 15)
         if stillThere then
             state.wpIndex = #wps
             -- Keep the unseated warp character on the safe stand-off spot,
@@ -1984,7 +1985,8 @@ local function pickDialogueOption(payload)
         end
     end
     if state.jobState == "ToDropoff" or state.arrived then
-        local choice = findId("done", "finish", "drop", "dropoff", "antar", "terima", "selesai", "iya", "yes")
+        local choice = findId("done", "finish", "drop", "dropoff", "antar", "terima",
+            "selesai", "serah", "deliver", "kirim", "iya", "yes")
         if choice then
             return choice
         end
@@ -2246,6 +2248,17 @@ function applyState(snapshot)
                 state.shopLastMove = nil
                 log("action", "Order ready - moving to TakePosition")
             end
+        end
+    end
+
+    -- AtDropoff/AtPickup means the game considers the leg reached. Keep the
+    -- latched arrival even if the server re-sends the route, otherwise the
+    -- script flies away and never finishes the handover.
+    if (state.jobState == "AtDropoff" or state.jobState == "AtPickup")
+        and state.routeTargetPos then
+        local rig = getRig()
+        if rig and flatDist(rig.root.Position, state.routeTargetPos) <= 25 then
+            state.arrived = true
         end
     end
 
@@ -3297,10 +3310,21 @@ on(RunService.Heartbeat, function(dt)
     local warpWanted = (CFG.driverMode == "Fly" or CFG.driverMode == "Teleport")
         or (state.autoPick == "Fly" or state.autoPick == "Teleport")
         or (state.autoCandidate == "Fly" or state.autoCandidate == "Teleport")
+    -- At a dropoff the game expects the courier on foot handing over the
+    -- package. Do not mount (or get yanked back to the bike) there.
+    local atDropoff = (state.jobState == "AtDropoff")
+    if atDropoff and rig.seated then
+        releaseKeys()
+        pcall(function()
+            rig.hum.Sit = false
+            rig.hum.Jump = true
+        end)
+    end
     -- Suppress Auto Mount only while warping. Once arrived, let it run so a
     -- bike is spawned/recalled at the destination for passenger pickups.
     local warpActive = warpWanted and not state.arrived
-    if not rig.seated and CFG.autoMount and not state.shopPhase and not warpActive then
+    if not rig.seated and CFG.autoMount and not state.shopPhase
+        and not warpActive and not atDropoff then
         mountAcc = mountAcc + dt
         if mountAcc >= 0.5 then
             mountAcc = 0
@@ -3317,7 +3341,8 @@ on(RunService.Heartbeat, function(dt)
     if state.arrived and (state.jobState == "ToPickup"
         or state.jobState == "ToDropoff"
         or state.jobState == "PickupProcessing"
-        or state.jobState == "AtPickup") then
+        or state.jobState == "AtPickup"
+        or state.jobState == "AtDropoff") then
         local now = os.clock()
         if now >= state.pickupPromptAt then
             state.pickupPromptAt = now + 2
