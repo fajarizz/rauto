@@ -1311,6 +1311,10 @@ state.refreshStockView = function(force)
             if state.stockStatus then
                 state.stockStatus.Text = "Snapshot timeout - retrying"
             end
+            if not state.stockTimeoutLogged then
+                state.stockTimeoutLogged = true
+                log("warn", "Stock Snapshot timed out - cancelled and retrying")
+            end
         else
             return
         end
@@ -1319,6 +1323,13 @@ state.refreshStockView = function(force)
         return
     end
     if not force and not state.stockDirty and now < (state.stockNextRefreshAt or 0) then
+        return
+    end
+    if not state.initialLoaded then
+        if state.stockStatus then
+            state.stockStatus.Text = "Waiting for initial state..."
+        end
+        state.stockNextRefreshAt = now + 1
         return
     end
     state.stockDirty = false
@@ -1384,6 +1395,7 @@ state.refreshStockView = function(force)
         state.stockNextRefreshAt = os.clock()
             + ((state.nextExchangeWait and state.nextExchangeWait(snap)) or 4)
         state.stockWaitLogged = false
+        state.stockTimeoutLogged = false
         if state.stockWaiting and state.stockStatus and not state.stockTradeBusy then
             state.stockStatus.Text = "Ready"
         end
