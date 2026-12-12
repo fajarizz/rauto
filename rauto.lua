@@ -4455,11 +4455,7 @@ local function hookExchange()
                 for i = 1, #args do
                     local v = args[i]
                     if type(v) == "table" then
-                        local keys = {}
-                        for k in pairs(v) do
-                            keys[#keys + 1] = tostring(k)
-                        end
-                        parts[i] = "<table " .. table.concat(keys, ",") .. ">"
+                        parts[i] = dumpValue(v, 0)
                     else
                         parts[i] = tostring(v)
                     end
@@ -4470,6 +4466,25 @@ local function hookExchange()
         return old(self, ...)
     end)
     log("info", "CityExchange hook installed - use the exchange UI now")
+end
+
+local function quoteExchange(args)
+    local rojek = ReplicatedStorage:FindFirstChild("Rojek")
+    local remotes = rojek and rojek:FindFirstChild("Remotes")
+    local ce = remotes and remotes:FindFirstChild("CityExchange")
+    if not ce then
+        log("warn", "CityExchange remote not found")
+        return false
+    end
+    local ok, res = pcall(function()
+        return ce:InvokeServer("Quote", args or { Side = "deposit", Quantity = 1000 })
+    end)
+    if ok then
+        log("info", "Quote -> " .. dumpValue(res, 0))
+    else
+        log("warn", "Quote failed: " .. tostring(res))
+    end
+    return ok, res
 end
 
 local function dumpAirdrop()
@@ -4568,10 +4583,12 @@ _G.RojekAuto = {
     DumpPrompts = dumpPrompts,
     DumpAirdrop = dumpAirdrop,
     DumpExchange = dumpExchange,
+    HookExchange = hookExchange,
+    QuoteExchange = quoteExchange,
 }
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.22: nested stock dump, CityExchange hook, airdrop marker dump.")
+log("info", "Build 0.4.23: QuoteExchange helper, value-printing exchange hook.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
