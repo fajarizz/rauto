@@ -45,7 +45,7 @@ local CFG = {
     dryRun = true,
     autoOnline = true,
     autoAccept = true,
-    autoMount = true,
+    autoMount = false,
     autoDialogue = true,
     autoDrive = true,
     autoShop = true,
@@ -2674,7 +2674,6 @@ end
 local function findAirdropWorldPos(area)
     local rig = getRig()
     local pos = rig and rig.root.Position
-    local areaFlat = tostring(area or ""):lower():gsub("%s+", "")
     local best, bestScore, bestD = nil, -1, math.huge
     local shown = 0
     for _, inst in ipairs(workspace:GetDescendants()) do
@@ -2697,8 +2696,6 @@ local function findAirdropWorldPos(area)
                 or name:find("parcel", 1, true) or name:find("hadiah", 1, true)
                 or name:find("supply", 1, true) then
                 score = 3
-            elseif areaFlat ~= "" and nameFlat:find(areaFlat, 1, true) then
-                score = 2
             end
             if score > 0 then
                 local p
@@ -2709,22 +2706,6 @@ local function findAirdropWorldPos(area)
                     p = att and att.WorldPosition or nil
                 else
                     p = instancePos(inst)
-                end
-                -- If this is the area/landmark model, prefer an airdrop/spawn
-                -- child over the area centre.
-                if score == 2 and isModel then
-                    for _, child in ipairs(inst:GetDescendants()) do
-                        local cn = child.Name:lower()
-                        if cn:find("airdrop", 1, true) or cn:find("bonus", 1, true)
-                            or cn:find("spawn", 1, true) then
-                            local cp = instancePos(child)
-                            if cp and cp.Magnitude > 1 then
-                                p = cp
-                                score = 4
-                                break
-                            end
-                        end
-                    end
                 end
                 if p and p.Magnitude > 1 then
                     local d = pos and (p - pos).Magnitude or 0
@@ -3772,7 +3753,7 @@ on(RunService.Heartbeat, function(dt)
     -- Suppress Auto Mount only while warping. Once arrived, let it run so a
     -- bike is spawned/recalled at the destination for passenger pickups.
     local warpActive = warpWanted and not state.arrived
-    if not rig.seated and CFG.autoMount and not state.shopPhase
+    if not rig.seated and CFG.autoMount and not warpWanted and not state.shopPhase
         and not warpActive and not stayOnFoot then
         mountAcc = mountAcc + dt
         if mountAcc >= 0.5 then
@@ -4030,6 +4011,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.6: camera restore, airdrop diagnostics, convert no-GPS toast to area scan.")
+log("info", "Build 0.4.7: no auto mount in Teleport/Fly, strict airdrop scan, camera restore.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
