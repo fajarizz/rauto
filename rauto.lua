@@ -124,6 +124,7 @@ local state = {
     shopStartedAt = 0,
     shopNpc = nil,
     shopTargetPos = nil,
+    shopTakenFor = nil,
     shopNpcScanAt = 0,
     shopPath = nil,
     shopPathIndex = 1,
@@ -2052,6 +2053,7 @@ function setRoute(route)
         state.shopPath = nil
         state.shopNpc = nil
         state.shopTargetPos = nil
+        state.shopTakenFor = nil
         state.nextMountAt = 0
         state.spawnAttempts = 0
         log("action", "Next leg ready - remounting")
@@ -2222,6 +2224,8 @@ function handleDialogue(payload)
         if sent and state.shopPhase and not notReady then
             -- Only a real handover advances the shop. The "still being
             -- prepared" reply must leave us waiting at the counter.
+            state.shopTakenFor = tostring(state.order and state.order.OrderId or "")
+                .. "|" .. tostring(state.routeTargetId or "")
             state.shopPhase = "Finishing"
             state.shopFinishAt = os.clock() + 1.8
         end
@@ -2254,6 +2258,7 @@ function handleReward(payload)
     state.shopPhase = nil
     state.shopFinishAt = nil
     state.shopPath = nil
+    state.shopTakenFor = nil
     state.autoPick = nil
     state.autoCandidate = nil
     exitFly()
@@ -2294,6 +2299,7 @@ local function clearJob(reason)
     state.shopPath = nil
     state.shopNpc = nil
     state.shopTargetPos = nil
+    state.shopTakenFor = nil
     state.autoPick = nil
     state.autoCandidate = nil
     exitFly()
@@ -2414,6 +2420,7 @@ function applyState(snapshot)
             state.shopPath = nil
             state.shopNpc = nil
             state.shopTargetPos = nil
+            state.shopTakenFor = nil
             exitFly()
             log("info", string.format(
                 "Order %s  %s%s",
@@ -3163,6 +3170,7 @@ function updateShop(rig)
         state.shopPath = nil
         state.shopNpc = nil
         state.shopTargetPos = nil
+        state.shopTakenFor = nil
         state.nextMountAt = 0
         state.spawnAttempts = 0
         log("action", "Shop pickup complete - remounting")
@@ -3792,10 +3800,15 @@ on(RunService.Heartbeat, function(dt)
     end
 
     -- Loaded mid-job at AtPickup: driveTick never runs, so the merchant shop
-    -- sequence never starts. Kick it off from the heartbeat.
+    -- sequence never starts. Kick it off from the heartbeat, but do not
+    -- restart it after a take while the server is still sending the next leg.
+    local shopKey = state.order
+        and (tostring(state.order.OrderId or "") .. "|" .. tostring(state.routeTargetId or ""))
+        or nil
     if not state.shopPhase and state.arrived and CFG.autoShop
         and (state.jobState == "AtPickup" or state.jobState == "PickupProcessing")
-        and isMerchantRoute(state.route) then
+        and isMerchantRoute(state.route)
+        and (not shopKey or state.shopTakenFor ~= shopKey) then
         beginShopSequence(rig)
     end
 
@@ -4077,6 +4090,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.8: free Daily box, no warp mount, strict airdrop, camera restore.")
+log("info", "Build 0.4.9: free Daily box, no shop restart after take, no warp mount.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
