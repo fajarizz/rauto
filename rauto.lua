@@ -4315,8 +4315,28 @@ local function dumpPrompts()
     log("info", "DumpPrompts: " .. count .. " nearby prompts")
 end
 
-local function dumpTableKeys(prefix, t, depth, max)
-    if type(t) ~= "table" or (depth or 0) > 2 then
+local function dumpValue(v, depth)
+    depth = depth or 0
+    if typeof(v) == "Vector3" then
+        return tostring(v)
+    end
+    if type(v) ~= "table" or depth > 3 then
+        return tostring(v)
+    end
+    local parts = {}
+    local n = 0
+    for k, val in pairs(v) do
+        n = n + 1
+        if n > 24 then
+            parts[#parts + 1] = "..."
+            break
+        end
+        parts[#parts + 1] = tostring(k) .. "=" .. dumpValue(val, depth + 1)
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function dumpTableKeys(prefix, t, depth, max)    if type(t) ~= "table" or (depth or 0) > 2 then
         return
     end
     local n = 0
@@ -4354,6 +4374,41 @@ local function dumpExchange()
                 if type(snap) == "table" and type(snap.State) == "table" then
                     log("info", "CityExchange Snapshot.State:")
                     dumpTableKeys("  State.", snap.State, 1, 80)
+                    local stocks = snap.State.Stocks
+                    if type(stocks) == "table" then
+                        local shown = 0
+                        for k, stock in pairs(stocks) do
+                            if type(stock) == "table" then
+                                shown = shown + 1
+                                log("info", "  Stock " .. tostring(k) .. " fields:")
+                                dumpTableKeys("    ", stock, 1, 25)
+                                local candles = stock.Candles
+                                if type(candles) == "table" then
+                                    local n = #candles
+                                    log("info", "    Candles = " ..
+                                        tostring(n > 0 and n or "map"))
+                                    if n > 0 then
+                                        for i = math.max(1, n - 4), n do
+                                            log("info", "      " .. i .. " = " ..
+                                                dumpValue(candles[i], 1))
+                                        end
+                                    else
+                                        local cshown = 0
+                                        for ci, cv in pairs(candles) do
+                                            cshown = cshown + 1
+                                            if cshown <= 5 then
+                                                log("info", "      " .. tostring(ci) .. " = " ..
+                                                    dumpValue(cv, 1))
+                                            end
+                                        end
+                                    end
+                                end
+                                if shown >= 8 then
+                                    break
+                                end
+                            end
+                        end
+                    end
                 end
             else
                 log("warn", "CityExchange Snapshot failed: " .. tostring(snap))
@@ -4376,6 +4431,45 @@ local function dumpExchange()
     else
         log("warn", "CityExchangeController not found")
     end
+end
+
+local function hookExchange()
+    local rojek = ReplicatedStorage:FindFirstChild("Rojek")
+    local remotes = rojek and rojek:FindFirstChild("Remotes")
+    local ce = remotes and remotes:FindFirstChild("CityExchange")
+    if not ce then
+        log("warn", "CityExchange remote not found")
+        return
+    end
+    if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+        log("warn", "Executor has no hookmetamethod/getnamecallmethod")
+        return
+    end
+    local old
+    old = hookmetamethod(game, "__namecall", function(self, ...)
+        if self == ce then
+            local method = getnamecallmethod()
+            if method == "InvokeServer" or method == "invokeServer" then
+                local args = { ... }
+                local parts = {}
+                for i = 1, #args do
+                    local v = args[i]
+                    if type(v) == "table" then
+                        local keys = {}
+                        for k in pairs(v) do
+                            keys[#keys + 1] = tostring(k)
+                        end
+                        parts[i] = "<table " .. table.concat(keys, ",") .. ">"
+                    else
+                        parts[i] = tostring(v)
+                    end
+                end
+                log("info", "CityExchange call: " .. table.concat(parts, ", "))
+            end
+        end
+        return old(self, ...)
+    end)
+    log("info", "CityExchange hook installed - use the exchange UI now")
 end
 
 local function dumpAirdrop()
@@ -4446,8 +4540,7 @@ local function dumpAirdrop()
 
     local ps = LocalPlayer:FindFirstChild("PlayerScripts")
     local client = ps and ps:FindFirstChild("RojekClient")
-    local mc = client and client:FindFirstChild("MapController")
-    if mc then
+    local mc = client and client:FindFirstChild("MapController")    if mc then
         local ok, mod = pcall(require, mc)
         if ok and type(mod) == "table" then
             for _, key in ipairs({ "CenterWorldPos", "Zoom", "Viewport", "Canvas",
@@ -4479,6 +4572,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.21: dialogue retries, wall path, DumpExchange/remotes.")
+log("info", "Build 0.4.22: nested stock dump, CityExchange hook, airdrop marker dump.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
