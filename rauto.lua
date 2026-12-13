@@ -67,6 +67,7 @@ local CFG = {
     debug = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
     speed = 55,
+    teleportSpeed = 170,
     warpHeight = 10,
     acceptDelay = 0.8,
     dialogueDelay = 0.9,
@@ -1784,19 +1785,19 @@ local controlsPad = make("UIPadding", {
 })
 controlsPad.Parent = controls
 local controlsLayout = make("UIListLayout", {
-    Padding = UDim.new(0, 6),
+    Padding = UDim.new(0, 5),
     SortOrder = Enum.SortOrder.LayoutOrder,
 })
 controlsLayout.Parent = controls
 
 local gridHolder = make("Frame", {
     LayoutOrder = 1,
-    Size = UDim2.new(1, 0, 0, 164),
+    Size = UDim2.new(1, 0, 0, 152),
     BackgroundTransparency = 1,
 })
 gridHolder.Parent = controls
 local grid = make("UIGridLayout", {
-    CellSize = UDim2.new(0.5, -3, 0, 24),
+    CellSize = UDim2.new(0.5, -3, 0, 22),
     CellPadding = UDim2.new(0, 6, 0, 4),
     SortOrder = Enum.SortOrder.LayoutOrder,
 })
@@ -1997,7 +1998,7 @@ end)
 local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Teleport", "Fly", "Humanoid", "None" }
 local modeRow = make("TextButton", {
     LayoutOrder = 2,
-    Size = UDim2.new(1, 0, 0, 28),
+    Size = UDim2.new(1, 0, 0, 24),
     BackgroundColor3 = C.card2,
     BorderSizePixel = 0,
     AutoButtonColor = false,
@@ -2018,7 +2019,7 @@ local modeName = make("TextLabel", {
 modeName.Parent = modeRow
 local modeValue = make("TextLabel", {
     Position = UDim2.new(1, -110, 0, 0),
-    Size = UDim2.fromOffset(100, 28),
+    Size = UDim2.fromOffset(100, 24),
     BackgroundTransparency = 1,
     Text = CFG.driverMode .. "  >",
     Font = Enum.Font.BuilderSansBold,
@@ -2056,7 +2057,7 @@ end)
 local function makeStepper(layoutOrder, label, key, step, min, max, fmt)
     local row = make("Frame", {
         LayoutOrder = layoutOrder,
-        Size = UDim2.new(1, 0, 0, 28),
+        Size = UDim2.new(1, 0, 0, 26),
         BackgroundColor3 = C.card2,
         BorderSizePixel = 0,
     })
@@ -2077,7 +2078,7 @@ local function makeStepper(layoutOrder, label, key, step, min, max, fmt)
 
     local value = make("TextLabel", {
         Position = UDim2.new(1, -108, 0, 0),
-        Size = UDim2.fromOffset(50, 28),
+        Size = UDim2.fromOffset(50, 26),
         BackgroundTransparency = 1,
         Text = string.format(fmt, CFG[key]),
         Font = Enum.Font.BuilderSansBold,
@@ -2116,8 +2117,17 @@ local function makeStepper(layoutOrder, label, key, step, min, max, fmt)
         value.Text = string.format(fmt, CFG[key])
     end
     local function nudge(delta)
+        local before = CFG[key]
         CFG[key] = math.clamp(CFG[key] + delta, min, max)
         refresh()
+        if CFG[key] ~= before then
+            if key == "speed" then
+                log("info", string.format("Cruise speed -> %d", CFG.speed))
+            elseif key == "teleportSpeed" then
+                log("info", string.format("Teleport speed -> %d studs/s",
+                    CFG.teleportSpeed))
+            end
+        end
     end
     minus.Activated:Connect(function()
         nudge(-step)
@@ -2129,13 +2139,14 @@ local function makeStepper(layoutOrder, label, key, step, min, max, fmt)
 end
 
 makeStepper(3, "Cruise speed", "speed", 5, 20, 100, "%d")
-makeStepper(4, "Reply delay", "dialogueDelay", 0.1, 0.3, 3.0, "%.1fs")
-makeStepper(5, "Accept delay", "acceptDelay", 0.1, 0.2, 3.0, "%.1fs")
+makeStepper(4, "Teleport speed", "teleportSpeed", 10, 50, 450, "%d")
+makeStepper(5, "Reply delay", "dialogueDelay", 0.1, 0.3, 3.0, "%.1fs")
+makeStepper(6, "Accept delay", "acceptDelay", 0.1, 0.2, 3.0, "%.1fs")
 
 -- diagnostics box
 local diagBox = make("Frame", {
-    LayoutOrder = 6,
-    Size = UDim2.new(1, 0, 0, 64),
+    LayoutOrder = 7,
+    Size = UDim2.new(1, 0, 0, 52),
     BackgroundColor3 = C.card2,
     BorderSizePixel = 0,
 })
@@ -3464,11 +3475,21 @@ local function teleportDrive(rig, target, dir)
     pcall(function()
         rig.hum.PlatformStand = true
     end)
+    -- Teleport speed is measured in studs/s. Higher values shorten the hop
+    -- interval instead of making every single jump larger.
+    local speed = math.max(tonumber(CFG.teleportSpeed) or 170, 1)
+    local interval = TELEPORT_INTERVAL
+    local step = speed * interval
+    if step > TELEPORT_MAX_HOP then
+        step = TELEPORT_MAX_HOP
+        interval = math.clamp(TELEPORT_MAX_HOP / speed, 0.15, TELEPORT_INTERVAL)
+    end
+
     local now = os.clock()
     if now < state.teleportNextAt then
         return
     end
-    state.teleportNextAt = now + TELEPORT_INTERVAL
+    state.teleportNextAt = now + interval
 
     local pos = rig.root.Position
     local delta = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
@@ -3477,7 +3498,7 @@ local function teleportDrive(rig, target, dir)
         return
     end
     local moveDir = delta.Unit
-    local step = math.min(d, TELEPORT_MAX_HOP)
+    step = math.min(d, math.max(step, 6))
     local newPos = pos + moveDir * step
     local look = Vector3.new(dir.X, 0, dir.Z)
     if look.Magnitude < 0.01 then
@@ -5124,7 +5145,8 @@ function driveTick(dt, rig)
     end
 
     if mode == "Teleport" then
-        state.driveReason = string.format("Teleport wp %d/%d d=%.0f", idx, #wps, d)
+        state.driveReason = string.format("Teleport wp %d/%d d=%.0f v=%.0f",
+            idx, #wps, d, math.max(tonumber(CFG.teleportSpeed) or 170, 1))
         teleportDrive(rig, target, dir)
     elseif mode == "Fly" then
         state.driveReason = string.format("Fly wp %d/%d d=%.0f", idx, #wps, d)
@@ -5268,7 +5290,6 @@ function updateStatus()
         kv("wp", string.format("%d/%d", math.min(state.wpIndex or 0, wpTotal), wpTotal)) .. "  " ..
             kv("left", string.format("%.0f", left)) .. "  " .. kv("vel", string.format("%.1f", speed)),
         kv("owner", owner) .. "  " .. kv("shop", state.shopPhase or "-"),
-        kv("drive", state.driveReason or "-"),
     }, "\n")
 end
 
@@ -6128,6 +6149,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.42: stock tab uses direct Snapshot on open/refresh.")
+log("info", "Build 0.4.43: separate Teleport speed stepper (50-450 studs/s).")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
