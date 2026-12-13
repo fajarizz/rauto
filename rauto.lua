@@ -65,6 +65,7 @@ local CFG = {
     exchangeLimitPrice = 0,
     goldenOnly = false,
     debug = true,
+    antiAfk = true,
     driverMode = "Teleport",  -- Auto | Keyboard | Velocity | Seat | CFrame | Teleport | Fly | Humanoid | None
     speed = 55,
     teleportSpeed = 170,
@@ -117,6 +118,8 @@ local state = {
     onlineBusy = false,
     phoneOpened = false,
     dryHintShown = false,
+    antiAfkCount = 0,
+    lastAntiAfkAt = 0,
     lastKeyDriveAt = 0,
     flyActive = false,
     flyUnseatAt = nil,
@@ -527,6 +530,58 @@ local function keyDrive(rig, dir)
         setKey("D", false)
     end
     state.lastKeyDriveAt = os.clock()
+end
+
+-- ================================================================
+-- Anti-AFK
+-- ================================================================
+local antiAfkConn = nil
+
+local function antiAfkPulse()
+    local now = os.clock()
+    if now - (state.lastAntiAfkAt or 0) < 5 then
+        return
+    end
+    state.lastAntiAfkAt = now
+
+    local ok = pcall(function()
+        local vu = game:GetService("VirtualUser")
+        vu:CaptureController()
+        vu:ClickButton2(Vector2.new(0, 0))
+    end)
+    if not ok then
+        ok = pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton1(Vector2.new(0, 0))
+        end)
+    end
+    state.antiAfkCount = (state.antiAfkCount or 0) + 1
+    if ok then
+        log("info", string.format("Anti-AFK: idle detected, nudged (%d)", state.antiAfkCount))
+    else
+        log("warn", "Anti-AFK: VirtualUser nudge failed")
+    end
+    if updateStatus then
+        updateStatus()
+    end
+end
+
+local function setAntiAfk(on)
+    CFG.antiAfk = on and true or false
+    if antiAfkConn then
+        pcall(function()
+            antiAfkConn:Disconnect()
+        end)
+        antiAfkConn = nil
+    end
+    if CFG.antiAfk then
+        antiAfkConn = LocalPlayer.Idled:Connect(antiAfkPulse)
+    end
+    log("info", "Anti-AFK " .. (CFG.antiAfk and "enabled" or "disabled"))
+    if updateStatus then
+        updateStatus()
+    end
 end
 
 -- ================================================================
@@ -1797,8 +1852,8 @@ local gridHolder = make("Frame", {
 })
 gridHolder.Parent = controls
 local grid = make("UIGridLayout", {
-    CellSize = UDim2.new(0.5, -3, 0, 22),
-    CellPadding = UDim2.new(0, 6, 0, 4),
+    CellSize = UDim2.new(0.5, -3, 0, 20),
+    CellPadding = UDim2.new(0, 6, 0, 2),
     SortOrder = Enum.SortOrder.LayoutOrder,
 })
 grid.Parent = gridHolder
@@ -1993,6 +2048,7 @@ state.depositToggle = makeToggle(12, "Auto Deposit", CFG.exchangeAutoDeposit, fu
     CFG.exchangeAutoDeposit = v and true or false
     log("info", "Exchange golden auto-deposit " .. (CFG.exchangeAutoDeposit and "enabled" or "disabled"))
 end)
+makeToggle(13, "Anti AFK", CFG.antiAfk, setAntiAfk)
 
 -- driver mode cycler
 local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Teleport", "Fly", "Humanoid", "None" }
@@ -5289,7 +5345,8 @@ function updateStatus()
         kv("seat", rig and rig.seated and "yes" or "no") .. "  " .. kv("mode", mode) .. "  " .. kv("anch", anchored),
         kv("wp", string.format("%d/%d", math.min(state.wpIndex or 0, wpTotal), wpTotal)) .. "  " ..
             kv("left", string.format("%.0f", left)) .. "  " .. kv("vel", string.format("%.1f", speed)),
-        kv("owner", owner) .. "  " .. kv("shop", state.shopPhase or "-"),
+        kv("owner", owner) .. "  " .. kv("shop", state.shopPhase or "-") .. "  " ..
+            kv("afk", tostring(state.antiAfkCount or 0)),
     }, "\n")
 end
 
@@ -5658,6 +5715,12 @@ function destroy()
         pcall(function()
             currentCameraConn:Disconnect()
         end)
+    end
+    if antiAfkConn then
+        pcall(function()
+            antiAfkConn:Disconnect()
+        end)
+        antiAfkConn = nil
     end
     if screen then
         pcall(function()
@@ -6147,8 +6210,9 @@ _G.RojekAuto = {
     end,
 }
 
+setAntiAfk(CFG.antiAfk)
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.43: separate Teleport speed stepper (50-400 studs/s).")
+log("info", "Build 0.4.44: add Anti-AFK toggle; separate Teleport speed stepper (50-400 studs/s).")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")

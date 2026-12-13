@@ -1,6 +1,10 @@
-# Rojek AutoPilot v0.3
+# Rojek AutoPilot v0.4
 
 Single-file executor script with a wide in-game panel for the Rojek client captured in this folder.
+
+## What changed in v0.4
+
+- **Anti-AFK toggle** (default ON): handles `Player.Idled` and sends a `VirtualUser` nudge so Roblox's ~20-minute idle kick never fires. It runs independently of Master/Dry Run; the diagnostics box shows the nudge count (`afk N`).
 
 ## What changed in v0.3
 
@@ -35,7 +39,7 @@ Left side:
 
 Right side:
 
-- Toggles: Master, Dry Run, Auto Online, Auto Accept, Auto Mount, Auto Dialogue, Auto Drive, Auto Shop, Debug Drive, Golden Only.
+- Toggles: Master, Dry Run, Auto Online, Auto Accept, Auto Mount, Auto Dialogue, Auto Drive, Auto Shop, Debug Drive, Golden Only, Exchange Auto, Auto Deposit, Anti AFK.
 - Driver mode cycler: `Auto`, `Keyboard`, `Velocity`, `Seat`, `CFrame`, `Teleport`, `Fly`, `Humanoid`, `None`. Default is `Teleport`.
 - Golden Only (default OFF): accepts only `CurrentOrder.IsGolden = true`; non-golden offers are declined so they don't block the next one.
 - Cruise speed, reply delay, accept delay steppers.
@@ -67,6 +71,17 @@ Use `copy` and send the `Drive probe` / `Drive[...]` / `Auto drive` lines if it 
 - After replying (or receiving the next non-merchant route), mount is re-enabled, the bike is reacquired (`Seat:Sit` or `SpawnMotor`), and the customer leg begins.
 
 If the shop NPC cannot be found, the log warns after 12 s; the script still answers a dialogue if the server sends one.
+
+## Anti-AFK
+
+The client still gets kicked after ~20 minutes without real input, even if the autopilot is moving. **Anti AFK** (default ON) listens to `LocalPlayer.Idled` and sends:
+
+```lua
+game:GetService("VirtualUser"):CaptureController()
+game:GetService("VirtualUser"):ClickButton2(Vector2.new(0, 0))
+```
+
+That counts as input and resets the idle timer before the kick. It is independent of Master/Dry Run; the diagnostics box keeps an `afk N` counter. If the log says `Anti-AFK: VirtualUser nudge failed`, the executor blocks that service — tell me which executor and we'll use its input API instead.
 
 ## Dry Run
 
