@@ -141,24 +141,28 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 - `CFrame`/velocity overrides, flying, and forced seating may violate the game's rules or server validation.
 - The dismount/remount shop flow is inferred from your description plus the captured cashier dialogue; the NPC names/ranges may need small adjustments.
 
-## Hosting / loading remotely (fixes the executor paste limit)
+## Hosting / loading remotely (fixes the executor paste/size limit)
 
-The script is ~91 KB; some executor editors cap a single pasted script. Keep `rauto.lua` online and paste only `RojekAutoLoader.lua`, which downloads and `loadstring`s it.
+The readable source is ~211 KB, which can exceed some executor fetch/compile limits. The loader tries `rauto.lua` first, then the generated **`rauto.min.lua`** (~117 KB), across three hosts. Paste only `RojekAutoLoader.lua` into the executor.
 
-### Option A — public GitHub repo (recommended)
+### Option A — public GitHub repo (this is the current setup)
 
-1. Create a new **public** repo, e.g. `rojek-autopilot`.
-2. In the repo: **Add file → Upload files**, and upload `rauto.lua` (the name is arbitrary).
-3. Open the file and click **Raw**. The URL looks like:
+1. Repo: `https://github.com/fajarizz/rauto` (branch `main`).
+2. Files: `rauto.lua` (source, for editing) and `rauto.min.lua` (generated, what the fallback uses).
+3. `RojekAutoLoader.lua` tries these in order:
+   ```text
+   https://raw.githubusercontent.com/fajarizz/rauto/main/rauto.lua
+   https://cdn.jsdelivr.net/gh/fajarizz/rauto@main/rauto.lua
+   https://cdn.statically.io/gh/fajarizz/rauto/main/rauto.lua
+   ...then the same three for rauto.min.lua
    ```
-   https://raw.githubusercontent.com/<user>/<repo>/main/rauto.lua
-   ```
-   Use `master` instead of `main` if that is your default branch.
-4. `RojekAutoLoader.lua` is a one-line downloader; change the owner/repo in the URL if yours differs:
-   ```lua
-   loadstring(game:HttpGet("https://raw.githack.com/yourname/rojek-autopilot/main/rauto.lua?v=" .. os.time()))()
-   ```
-5. Paste **only the loader** into the executor. The `?v=os.time()` query keeps it on the newest commit.
+4. Paste **only the loader** into the executor. It prints `[rauto] ...` warnings if every source fails. The `?v=os.time()` query keeps it on the newest commit.
+
+If you edit `rauto.lua` yourself, the loader keeps using the source as long as the executor can compile it. Regenerate the fallback after big changes with:
+```sh
+npx luamin -f rauto.lua > rauto.min.lua
+```
+(or ask me and I'll rebuild it).
 
 ### Option B — secret Gist (unlisted, no repo needed)
 
