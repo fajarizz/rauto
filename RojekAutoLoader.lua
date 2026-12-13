@@ -1,17 +1,3 @@
---[[
-    RojekAuto loader (tiny - paste this into the executor)
-    ---------------------------------------------------------
-    1. Put rauto.lua in a PUBLIC GitHub repo
-    2. Edit REPO / BRANCH below
-    3. Paste only this loader into the executor
-
-    Raw URL format:
-      https://raw.githubusercontent.com/<user>/<repo>/<branch>/rauto.lua
-
-    The ?v=os.time() query busts raw.githubusercontent cache, so a
-    re-executed loader picks up your latest commit.
-]]
-
 local REPO = "fajarizz/rauto"   -- e.g. "aharen/rojek-autopilot"
 local BRANCH = "master"                -- "main" or "master"
 local FILE = "rauto.lua"
@@ -24,7 +10,6 @@ local URLS = {
 }
 
 local function httpGet(url)
-    -- 1) Roblox HTTP (works in most executors)
     if game and game.HttpGet then
         local ok, res = pcall(function()
             return game:HttpGet(url)
@@ -33,8 +18,7 @@ local function httpGet(url)
             return res
         end
     end
-
-    -- 2) Executor backends
+    
     local req
     if typeof(syn) == "table" then
         req = syn.request

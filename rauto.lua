@@ -1,5 +1,5 @@
 --[[
-    Rojek AutoPilot  v0.3
+    Rojek AutoPilot  v0.4
     ---------------------------------------------------------------
     Built from Cobalt captures in this folder:
       * PlayerAction: AcceptOffer / DeclineOffer / CancelOrder /
@@ -49,6 +49,7 @@ local CFG = {
     autoDialogue = true,
     autoDrive = true,
     autoShop = true,
+    antiAfk = true,
     debug = true,
     driverMode = "Auto",      -- Auto | Velocity | Seat | CFrame | Humanoid | None
     speed = 55,
@@ -98,6 +99,8 @@ local state = {
     lastKeyDriveAt = 0,
     flyActive = false,
     flyUnseatAt = nil,
+    antiAfkCount = 0,
+    lastAntiAfkAt = 0,
     initialLoaded = false,
     pulling = false,
     full = nil,
@@ -459,6 +462,58 @@ local function keyDrive(rig, dir)
 end
 
 -- ================================================================
+-- Anti-AFK
+-- ================================================================
+local antiAfkConn = nil
+
+local function antiAfkPulse()
+    local now = os.clock()
+    if now - (state.lastAntiAfkAt or 0) < 5 then
+        return
+    end
+    state.lastAntiAfkAt = now
+
+    local ok = pcall(function()
+        local vu = game:GetService("VirtualUser")
+        vu:CaptureController()
+        vu:ClickButton2(Vector2.new(0, 0))
+    end)
+    if not ok then
+        ok = pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton1(Vector2.new(0, 0))
+        end)
+    end
+    state.antiAfkCount = (state.antiAfkCount or 0) + 1
+    if ok then
+        log("info", string.format("Anti-AFK: idle detected, nudged (%d)", state.antiAfkCount))
+    else
+        log("warn", "Anti-AFK: VirtualUser nudge failed")
+    end
+    if updateStatus then
+        updateStatus()
+    end
+end
+
+local function setAntiAfk(on)
+    CFG.antiAfk = on and true or false
+    if antiAfkConn then
+        pcall(function()
+            antiAfkConn:Disconnect()
+        end)
+        antiAfkConn = nil
+    end
+    if CFG.antiAfk then
+        antiAfkConn = LocalPlayer.Idled:Connect(antiAfkPulse)
+    end
+    log("info", "Anti-AFK " .. (CFG.antiAfk and "enabled" or "disabled"))
+    if updateStatus then
+        updateStatus()
+    end
+end
+
+-- ================================================================
 -- GUI (horizontal: status+log left, controls right)
 -- ================================================================
 local guiParent
@@ -597,7 +652,7 @@ local subtitle = make("TextLabel", {
     Position = UDim2.fromOffset(48, 23),
     Size = UDim2.new(1, -60, 0, 14),
     BackgroundTransparency = 1,
-    Text = "v0.3  *  paused",
+    Text = "v0.4  *  paused",
     Font = Enum.Font.BuilderSans,
     TextSize = 10,
     TextColor3 = C.muted,
@@ -988,6 +1043,7 @@ makeToggle(6, "Auto Dialogue", CFG.autoDialogue, onDialogue)
 makeToggle(7, "Auto Drive", CFG.autoDrive, onDrive)
 makeToggle(8, "Auto Shop", CFG.autoShop, onShop)
 makeToggle(9, "Debug Drive", CFG.debug, onDebug)
+makeToggle(10, "Anti AFK", CFG.antiAfk, setAntiAfk)
 
 -- driver mode cycler
 local MODES = { "Auto", "Keyboard", "Velocity", "Seat", "CFrame", "Fly", "Humanoid", "None" }
@@ -2765,7 +2821,7 @@ function updateStatus()
     end
 
     stateLabel.Text = "<font color='#" .. hex(color) .. "'>o</font>  " .. esc(label)
-    subtitle.Text = "v0.3  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
+    subtitle.Text = "v0.4  *  " .. label:lower() .. (CFG.dryRun and "  *  dry-run" or "")
 
     local wpTotal = #state.waypoints
     local left = 0
@@ -2809,7 +2865,8 @@ function updateStatus()
         kv("seat", rig and rig.seated and "yes" or "no") .. "  " .. kv("mode", mode) .. "  " .. kv("anch", anchored),
         kv("wp", string.format("%d/%d", math.min(state.wpIndex or 0, wpTotal), wpTotal)) .. "  " ..
             kv("left", string.format("%.0f", left)) .. "  " .. kv("vel", string.format("%.1f", speed)),
-        kv("owner", owner) .. "  " .. kv("shop", state.shopPhase or "-"),
+        kv("owner", owner) .. "  " .. kv("shop", state.shopPhase or "-") .. "  " ..
+            kv("afk", tostring(state.antiAfkCount or 0)),
         kv("drive", state.driveReason or "-"),
     }, "\n")
 end
@@ -2980,6 +3037,12 @@ function destroy()
             currentCameraConn:Disconnect()
         end)
     end
+    if antiAfkConn then
+        pcall(function()
+            antiAfkConn:Disconnect()
+        end)
+        antiAfkConn = nil
+    end
     if screen then
         pcall(function()
             screen:Destroy()
@@ -3057,7 +3120,8 @@ _G.RojekAuto = {
     DumpPhone = dumpPhoneButtons,
 }
 
+setAntiAfk(CFG.antiAfk)
 updateStatus()
-log("info", "Rojek AutoPilot v0.3 loaded. Master OFF. RightShift hides the panel.")
+log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
