@@ -2139,7 +2139,7 @@ local function makeStepper(layoutOrder, label, key, step, min, max, fmt)
 end
 
 makeStepper(3, "Cruise speed", "speed", 5, 20, 100, "%d")
-makeStepper(4, "Teleport speed", "teleportSpeed", 10, 50, 450, "%d")
+makeStepper(4, "Teleport speed", "teleportSpeed", 10, 50, 400, "%d")
 makeStepper(5, "Reply delay", "dialogueDelay", 0.1, 0.3, 3.0, "%.1fs")
 makeStepper(6, "Accept delay", "acceptDelay", 0.1, 0.2, 3.0, "%.1fs")
 
@@ -6149,6 +6149,6 @@ _G.RojekAuto = {
 
 updateStatus()
 log("info", "Rojek AutoPilot v0.4 loaded. Master OFF. RightShift hides the panel.")
-log("info", "Build 0.4.43: separate Teleport speed stepper (50-450 studs/s).")
+log("info", "Build 0.4.43: separate Teleport speed stepper (50-400 studs/s).")
 log("info", "Dry Run is ON - only state reads until you turn it off.")
 log("info", "If the bike stands still, check the probe line and Drive[] logs, then use copy.")
