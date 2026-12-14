@@ -27,12 +27,27 @@ local HOSTS = {
 }
 local compile = loadstring or load
 
-local function fetch(url)
-    local ok, body = pcall(game.HttpGet, game, url .. "?v=" .. os.time())
+local function httpGet(url)
+    local ok, body = pcall(game.HttpGet, game, url)
     if ok and type(body) == "string" and #body > 1000 then
         return body
     end
+    local req = (syn and syn.request) or (http and http.request)
+        or http_request or request
+    if req then
+        local ok2, res = pcall(req, { Url = url, Method = "GET" })
+        if ok2 and type(res) == "table" then
+            local body2 = res.Body or res.body
+            if type(body2) == "string" and #body2 > 1000 then
+                return body2
+            end
+        end
+    end
     return nil
+end
+
+local function fetch(url)
+    return httpGet(url .. "?v=" .. os.time())
 end
 
 local function tryCompile(body, name)

@@ -143,18 +143,19 @@ Open the phone dashboard first; it logs every visible `GuiButton` with its full 
 
 ## Hosting / loading remotely (fixes the executor paste/size limit)
 
-The readable source is ~211 KB, which can exceed some executor fetch/compile limits. The loader tries `rauto.lua` first, then the generated **`rauto.min.lua`** (~117 KB), across three hosts. Paste only `RojekAutoLoader.lua` into the executor.
+The readable source is ~211 KB, which can exceed some executor fetch/compile limits. The loader tries the generated **`rauto.min.lua`** (~117 KB) first, then `rauto.lua`, across four hosts. It also wraps compilation in `pcall` so an oversized source falls through to the minified build instead of aborting. Paste only `RojekAutoLoader.lua` into the executor.
 
 ### Option A — public GitHub repo (this is the current setup)
 
 1. Repo: `https://github.com/fajarizz/rauto` (branch `main`).
 2. Files: `rauto.lua` (source, for editing) and `rauto.min.lua` (generated, what the fallback uses).
-3. `RojekAutoLoader.lua` tries these in order:
+3. `RojekAutoLoader.lua` resolves the latest commit SHA, then tries these in order:
    ```text
-   https://raw.githubusercontent.com/fajarizz/rauto/main/rauto.lua
-   https://cdn.jsdelivr.net/gh/fajarizz/rauto@main/rauto.lua
-   https://cdn.statically.io/gh/fajarizz/rauto/main/rauto.lua
-   ...then the same three for rauto.min.lua
+   https://raw.githack.com/fajarizz/rauto/<sha>/rauto.min.lua
+   https://cdn.jsdelivr.net/gh/fajarizz/rauto@<sha>/rauto.min.lua
+   https://raw.githubusercontent.com/fajarizz/rauto/<sha>/rauto.min.lua
+   https://cdn.statically.io/gh/fajarizz/rauto/<sha>/rauto.min.lua
+   ...then the same four for rauto.lua
    ```
 4. Paste **only the loader** into the executor. It prints `[rauto] ...` warnings if every source fails. The `?v=os.time()` query keeps it on the newest commit.
 
